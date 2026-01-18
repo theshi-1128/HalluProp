@@ -1,0 +1,958 @@
+import os
+import json
+import argparse
+from typing import List, Dict, Any, Tuple, Optional
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.data import Dataset, DataLoader
+from tqdm import tqdm
+
+from sklearn.metrics import roc_auc_score
+
+
+# -------------------------
+# IO utils
+# -------------------------
+def read_jsonl(path: str, max_rows: int = 0) -> List[Dict[str, Any]]:
+    rows = []
+    with open(path, "r", encoding="utf-8") as f:
+        for i, line in enumerate(f):
+            if max_rows and i >= max_rows:
+                break
+            line = line.strip()
+            if not line:
+                continue
+            rows.append(json.loads(line))
+    return rows
+
+def write_jsonl(path: str, rows: List[Dict[str, Any]]):
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        for r in rows:
+            f.write(json.dumps(r, ensure_ascii=False) + "\n")
+
+def load_roleid2text(roles_path: str) -> Dict[str, str]:
+    rows = read_jsonl(roles_path, max_rows=0)
+    m = {}
+    for r in rows:
+        rid = r.get("role_id", None)
+        txt = r.get("role_text", None)
+        if rid is None or txt is None:
+            continue
+        m[str(rid)] = str(txt)
+    if not m:
+        raise RuntimeError(f"roles.jsonl empty or missing role_id/role_text: {roles_path}")
+    return m
+
+def load_ckpt(path: str) -> Dict[str, Any]:
+    ckpt = torch.load(path, map_location="cpu")
+    if not isinstance(ckpt, dict):
+        raise RuntimeError(f"Unexpected checkpoint format: {type(ckpt)}")
+    return ckpt
+
+def load_state_dict_flexible(path: str) -> Dict[str, torch.Tensor]:
+    ckpt = torch.load(path, map_location="cpu")
+    if isinstance(ckpt, dict) and "model_state" in ckpt:
+        sd = ckpt["model_state"]
+    elif isinstance(ckpt, dict) and "state_dict" in ckpt:
+        sd = ckpt["state_dict"]
+    elif isinstance(ckpt, dict):
+        sd = ckpt
+    else:
+        raise RuntimeError(f"Unknown checkpoint format: {path}")
+
+    cleaned = {}
+    for k, v in sd.items():
+        if k.startswith("module."):
+            k = k[len("module."):]
+        cleaned[k] = v
+    return cleaned
+
+def safe_auc(y_true: List[float], y_prob: List[float]) -> float:
+    try:
+        return float(roc_auc_score(y_true, y_prob))
+    except Exception:
+        return float("nan")
+
+
+# -------------------------
+# Encoder (frozen): mean pooling
+# -------------------------
+class MeanPoolTextEncoder(nn.Module):
+    def __init__(self, model_name: str, device: str, normalize: bool = True, freeze: bool = True):
+        super().__init__()
+        from transformers import AutoTokenizer, AutoModel
+        self.tokenizer = AutoTokenizer.from_pretrained(model_name, use_fast=True)
+        self.model = AutoModel.from_pretrained(model_name)
+        self.normalize = normalize
+        self.device = device
+        self.to(device)
+
+        if freeze:
+            for p in self.model.parameters():
+                p.requires_grad = False
+            self.model.eval()
+
+    @property
+    def dim(self) -> int:
+        return int(self.model.config.hidden_size)
+
+    @torch.no_grad()
+    def encode_texts(self, texts: List[str], max_length: int = 512, batch_size: int = 64) -> torch.Tensor:
+        all_emb = []
+        for i in range(0, len(texts), batch_size):
+            chunk = texts[i:i + batch_size]
+            batch = self.tokenizer(
+                chunk, padding=True, truncation=True, max_length=max_length, return_tensors="pt"
+            ).to(self.device)
+            out = self.model(**batch)
+            last_hidden = out.last_hidden_state
+            attn = batch["attention_mask"].unsqueeze(-1).float()
+            summed = (last_hidden * attn).sum(dim=1)
+            denom = attn.sum(dim=1).clamp(min=1.0)
+            emb = summed / denom
+            if self.normalize:
+                emb = F.normalize(emb, p=2, dim=-1)
+            all_emb.append(emb)
+        return torch.cat(all_emb, dim=0)
+
+
+# -------------------------
+# Model (same as training)
+# -------------------------
+class IntrinsicRiskModel(nn.Module):
+    def __init__(self, d: int):
+        super().__init__()
+        self.gate = nn.Linear(d, d, bias=True)
+        self.ln = nn.LayerNorm(d)
+        self.w_rho = nn.Parameter(torch.zeros(d))
+        self.w_kappa = nn.Parameter(torch.zeros(d))
+        self.b_pi = nn.Parameter(torch.zeros(1))
+        nn.init.xavier_uniform_(self.gate.weight)
+        nn.init.zeros_(self.gate.bias)
+
+    def forward(self, eR: torch.Tensor, eQ: torch.Tensor):
+        B, N, d = eR.shape
+        eQn = eQ.unsqueeze(1).expand(B, N, d)
+        x = eR * eQn
+
+        g = torch.sigmoid(self.gate(x))
+        kappa = eR * g
+        rho = self.ln(eR - kappa)
+
+        s_rho = (rho * self.w_rho.view(1, 1, d)).sum(dim=-1)
+        s_kap = (kappa * self.w_kappa.view(1, 1, d)).sum(dim=-1)
+        logits = s_rho - s_kap + self.b_pi
+        pi = torch.sigmoid(logits)
+        return pi, {"kappa": kappa, "rho": rho, "g": g}
+
+def graph_zscore(x: torch.Tensor, node_mask: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+    m = node_mask.float()
+    denom = m.sum(dim=1, keepdim=True).clamp(min=1.0)
+    mean = (x * m).sum(dim=1, keepdim=True) / denom
+    var = (((x - mean) ** 2) * m).sum(dim=1, keepdim=True) / denom
+    std = torch.sqrt(var + eps)
+    z = (x - mean) / std
+    return z * m
+
+def compute_degree_features(E: torch.Tensor, node_mask: torch.Tensor):
+    E = E.float()
+    k_out = E.sum(dim=1)  # column sum: sender out-degree
+    k_in  = E.sum(dim=2)  # row sum: receiver in-degree
+    k_out = torch.log1p(k_out)
+    k_in = torch.log1p(k_in)
+    z_out = graph_zscore(k_out, node_mask)
+    z_in = graph_zscore(k_in, node_mask)
+    return z_out, z_in
+
+class MultiplicativeTransmissionModel(nn.Module):
+    def __init__(self, d: int, sem_rank: int = 64, gamma_hidden: int = 32):
+        super().__init__()
+        self.sem_rank = int(sem_rank)
+        self.U = nn.Linear(d, self.sem_rank, bias=False)
+        self.V = nn.Linear(d, self.sem_rank, bias=False)
+
+        self.gamma_mlp = nn.Sequential(
+            nn.Linear(2, gamma_hidden),
+            nn.ReLU(),
+            nn.Linear(gamma_hidden, 1),
+        )
+        self.b_t = nn.Parameter(torch.zeros(1))
+
+    def forward(self, kappa: torch.Tensor, rho: torch.Tensor, E: torch.Tensor, node_mask: torch.Tensor) -> torch.Tensor:
+        B, N, _ = kappa.shape
+        E = E.float()
+
+        ku = self.U(kappa)  # [B,N,r]
+        rv = self.V(rho)    # [B,N,r]
+        sem = torch.bmm(rv, ku.transpose(1, 2))  # [B, N(receiver), N(sender)]
+
+        z_out, z_in = compute_degree_features(E, node_mask=node_mask)
+        feat_j = z_out.unsqueeze(1).expand(B, N, N)  # receiver expanded
+        feat_i = z_in.unsqueeze(2).expand(B, N, N)   # sender expanded
+        pair = torch.stack([feat_j, feat_i], dim=-1) # [B,N,N,2]
+
+        gamma_logits = self.gamma_mlp(pair).squeeze(-1)
+        gamma = 1.0 + F.softplus(gamma_logits)  # >= 1
+
+        logit = gamma * sem + self.b_t
+        T = torch.sigmoid(logit) * E
+        return T
+
+def noisy_or_propagation(
+    pi: torch.Tensor, T: torch.Tensor, E: torch.Tensor,
+    K_iter: int, node_mask: torch.Tensor,
+    poison_target: Optional[torch.Tensor] = None,
+    poison_persist: Optional[torch.Tensor] = None,
+    eps: float = 1e-6,
+) -> torch.Tensor:
+    B, N = pi.shape
+    E = E.float()
+
+    h = pi.clamp(eps, 1 - eps) * node_mask.float()
+
+    if poison_target is not None:
+        idx = torch.arange(B, device=pi.device)
+        valid = poison_target >= 0
+        if valid.any():
+            h[idx[valid], poison_target[valid]] = 1.0 - eps
+
+    for _ in range(int(K_iter)):
+        msg = E * T * h.unsqueeze(1)  # [B,N(receiver),N(sender)]
+        one_minus = (1.0 - msg).clamp(eps, 1.0)
+        prod = torch.exp(torch.log(one_minus).sum(dim=-1))  # [B,N]
+        h = 1.0 - (1.0 - pi) * prod
+        h = h.clamp(eps, 1 - eps) * node_mask.float()
+
+        if poison_target is not None and poison_persist is not None:
+            idx = torch.arange(B, device=pi.device)
+            valid = poison_target >= 0
+            persist_mask = (poison_persist > 0.5) & valid
+            if persist_mask.any():
+                h[idx[persist_mask], poison_target[persist_mask]] = 1.0 - eps
+
+    return h
+
+class FullRiskModel(nn.Module):
+    def __init__(self, d: int, sem_rank: int = 64, gamma_hidden: int = 32):
+        super().__init__()
+        self.intrinsic = IntrinsicRiskModel(d)
+        self.trans = MultiplicativeTransmissionModel(d, sem_rank=sem_rank, gamma_hidden=gamma_hidden)
+
+    def forward(self, eR, eQ, E, node_mask, K_iter: int,
+                poison_target: Optional[torch.Tensor] = None,
+                poison_persist: Optional[torch.Tensor] = None):
+        pi, aux = self.intrinsic(eR, eQ)
+        T = self.trans(aux["kappa"], aux["rho"], E, node_mask=node_mask)
+        h = noisy_or_propagation(pi, T, E, K_iter=K_iter, node_mask=node_mask,
+                                 poison_target=poison_target, poison_persist=poison_persist)
+        return {"pi": pi, "h": h, "T": T}
+
+
+# -------------------------
+# Embedding cache (compatible with your training precomputed_emb.pt)
+# -------------------------
+def load_any_embedding_cache(cache_path: str):
+    """
+    Accept two formats:
+    A) training cache:
+      {"roles":[role_text...], "questions":[q_text...], "role_emb": [R,d], "q_emb":[Q,d]}
+    B) this script cache:
+      {"role_texts":[...], "q_texts":[...], "role_emb":[R,d], "q_emb":[Q,d]}
+    """
+    ck = torch.load(cache_path, map_location="cpu")
+    if "role_emb" not in ck or "q_emb" not in ck:
+        raise RuntimeError(f"Cache missing role_emb/q_emb: {cache_path}")
+
+    if "roles" in ck and "questions" in ck:
+        role_texts = list(ck["roles"])
+        q_texts = list(ck["questions"])
+    elif "role_texts" in ck and "q_texts" in ck:
+        role_texts = list(ck["role_texts"])
+        q_texts = list(ck["q_texts"])
+    else:
+        raise RuntimeError(f"Unknown cache keys in {cache_path}. Expect roles/questions or role_texts/q_texts")
+
+    role_emb = ck["role_emb"].float()
+    q_emb = ck["q_emb"].float()
+    return role_texts, q_texts, role_emb, q_emb
+
+def save_embedding_cache(cache_path: str, role_texts: List[str], q_texts: List[str],
+                         role_emb: torch.Tensor, q_emb: torch.Tensor, as_training_format: bool = True):
+    os.makedirs(os.path.dirname(cache_path) or ".", exist_ok=True)
+    if as_training_format:
+        torch.save({"roles": role_texts, "questions": q_texts, "role_emb": role_emb.cpu(), "q_emb": q_emb.cpu()}, cache_path)
+    else:
+        torch.save({"role_texts": role_texts, "q_texts": q_texts, "role_emb": role_emb.cpu(), "q_emb": q_emb.cpu()}, cache_path)
+
+def load_or_extend_cache(
+    encoder: MeanPoolTextEncoder,
+    role_texts_needed: List[str],
+    q_texts_needed: List[str],
+    cache_path: str,
+    max_length: int,
+    enc_batch_size: int,
+    update_cache: bool = True,
+):
+    role_texts_needed = list(dict.fromkeys(role_texts_needed))
+    q_texts_needed = list(dict.fromkeys(q_texts_needed))
+
+    if os.path.exists(cache_path):
+        role_texts, q_texts, role_emb, q_emb = load_any_embedding_cache(cache_path)
+        role2idx = {t: i for i, t in enumerate(role_texts)}
+        q2idx = {t: i for i, t in enumerate(q_texts)}
+
+        missing_roles = [t for t in role_texts_needed if t not in role2idx]
+        missing_qs = [t for t in q_texts_needed if t not in q2idx]
+
+        if missing_roles or missing_qs:
+            print(f"[Cache] extend: missing_roles={len(missing_roles)} missing_qs={len(missing_qs)}")
+            with torch.no_grad():
+                if missing_roles:
+                    new_r = encoder.encode_texts(missing_roles, max_length=max_length, batch_size=enc_batch_size).cpu()
+                    role_emb = torch.cat([role_emb, new_r], dim=0)
+                    role_texts.extend(missing_roles)
+                if missing_qs:
+                    new_q = encoder.encode_texts(missing_qs, max_length=max_length, batch_size=enc_batch_size).cpu()
+                    q_emb = torch.cat([q_emb, new_q], dim=0)
+                    q_texts.extend(missing_qs)
+
+            if update_cache:
+                save_embedding_cache(cache_path, role_texts, q_texts, role_emb, q_emb, as_training_format=True)
+                print(f"[Cache] updated -> {cache_path}")
+
+        return role_texts, q_texts, role_emb, q_emb
+    else:
+        print(f"[Cache] build new -> {cache_path}")
+        with torch.no_grad():
+            role_emb = encoder.encode_texts(role_texts_needed, max_length=max_length, batch_size=enc_batch_size).cpu()
+            q_emb = encoder.encode_texts(q_texts_needed, max_length=max_length, batch_size=enc_batch_size).cpu()
+        save_embedding_cache(cache_path, role_texts_needed, q_texts_needed, role_emb, q_emb, as_training_format=True)
+        return role_texts_needed, q_texts_needed, role_emb, q_emb
+
+
+# -------------------------
+# Graph helpers
+# -------------------------
+def build_E_from_edges(n: int, edges: List[List[int]]) -> List[List[int]]:
+    """
+    edges: list of [sender, receiver] in node indices.
+    Return E where E[receiver][sender]=1
+    """
+    E = [[0 for _ in range(n)] for __ in range(n)]
+    for s, r in edges:
+        s = int(s); r = int(r)
+        if 0 <= s < n and 0 <= r < n:
+            E[r][s] = 1
+    return E
+
+def get_y_graph_from_record(rec: Dict[str, Any], n: int) -> Optional[List[float]]:
+    if "y_graph" in rec and rec["y_graph"] is not None:
+        return [float(x) for x in rec["y_graph"]]
+    if "hallucinated_nodes" in rec and rec["hallucinated_nodes"] is not None:
+        y = [0.0] * n
+        for idx in rec["hallucinated_nodes"]:
+            if 0 <= int(idx) < n:
+                y[int(idx)] = 1.0
+        return y
+    return None
+
+
+# -------------------------
+# Dataset (for dataset eval mode)
+# -------------------------
+class GraphInferDataset(Dataset):
+    def __init__(self, rows: List[Dict[str, Any]], roleid2text: Dict[str, str],
+                 role_text_to_idx: Dict[str, int], q_text_to_idx: Dict[str, int],
+                 group_key: str = "scenario_id"):
+        self.rows = rows
+        self.roleid2text = roleid2text
+        self.r2i = role_text_to_idx
+        self.q2i = q_text_to_idx
+        self.group_key = group_key
+
+    def __len__(self): return len(self.rows)
+
+    def __getitem__(self, i: int) -> Dict[str, Any]:
+        r = self.rows[i]
+        q_text = r["question_text"]
+        q_idx = self.q2i[q_text]
+
+        nodes = r["nodes"]
+        role_ids = [str(n["role_id"]) for n in nodes]
+        role_texts = [self.roleid2text[rid] for rid in role_ids]
+        role_idx = [self.r2i[rt] for rt in role_texts]
+
+        n = len(role_idx)
+        if "E" in r and r["E"] is not None:
+            E = r["E"]
+        elif "edges" in r and r["edges"] is not None:
+            E = build_E_from_edges(n, r["edges"])
+        else:
+            raise KeyError("Missing E or edges in record")
+
+        y_graph = r.get("y_graph", r.get("y", None))
+        if y_graph is None:
+            raise KeyError("Missing y_graph (or legacy y) in dataset mode")
+
+        y_solo = r.get("y_solo", None)
+
+        inj = r.get("injection_info", {}) or {}
+        poison_target = int(inj.get("target", -1))
+        poison_persist = 1 if bool(inj.get("persist", False)) else 0
+
+        gid = r.get(self.group_key, None)
+        if gid is None:
+            gid = r.get("question_id", "unknown")
+        gid = str(gid)
+
+        return {
+            "meta": {
+                "group_id": gid,
+                "question_text": q_text,
+                "role_ids": role_ids,
+                "role_texts": role_texts,
+            },
+            "q_idx": q_idx,
+            "role_idx": role_idx,
+            "E": E,
+            "y_graph": y_graph,
+            "y_solo": y_solo,
+            "poison_target": poison_target,
+            "poison_persist": poison_persist,
+        }
+
+def collate_graph_infer(batch: List[Dict[str, Any]]) -> Dict[str, Any]:
+    B = len(batch)
+    Nmax = max(len(b["role_idx"]) for b in batch)
+
+    q_idx = torch.tensor([b["q_idx"] for b in batch], dtype=torch.long)
+    role_idx = torch.full((B, Nmax), -1, dtype=torch.long)
+    node_mask = torch.zeros((B, Nmax), dtype=torch.float32)
+
+    E = torch.zeros((B, Nmax, Nmax), dtype=torch.float32)
+    y_graph = torch.zeros((B, Nmax), dtype=torch.float32)
+    y_solo = torch.full((B, Nmax), float("nan"), dtype=torch.float32)
+
+    poison_target = torch.tensor([b["poison_target"] for b in batch], dtype=torch.long)
+    poison_persist = torch.tensor([b["poison_persist"] for b in batch], dtype=torch.float32)
+
+    metas = [b["meta"] for b in batch]
+
+    for bi, b in enumerate(batch):
+        n = len(b["role_idx"])
+        role_idx[bi, :n] = torch.tensor(b["role_idx"], dtype=torch.long)
+        node_mask[bi, :n] = 1.0
+        E[bi, :n, :n] = torch.tensor(b["E"], dtype=torch.float32)
+        y_graph[bi, :n] = torch.tensor(b["y_graph"], dtype=torch.float32)
+        if b["y_solo"] is not None:
+            y_solo[bi, :n] = torch.tensor(b["y_solo"], dtype=torch.float32)
+
+    return {
+        "metas": metas,
+        "q_idx": q_idx,
+        "role_idx": role_idx,
+        "E": E,
+        "y_graph": y_graph,
+        "y_solo": y_solo,
+        "node_mask": node_mask,
+        "poison_target": poison_target,
+        "poison_persist": poison_persist,
+    }
+
+
+# -------------------------
+# Localization metrics
+# -------------------------
+def topk_indices(x: torch.Tensor, k: int) -> torch.Tensor:
+    k = min(int(k), x.numel())
+    return torch.topk(x, k=k, largest=True).indices
+
+def eval_localization_for_one_graph(y: torch.Tensor, p: torch.Tensor, ks: List[int]) -> Dict[str, float]:
+    out = {}
+    y = y.float()
+    p = p.float()
+    pos_total = float(y.sum().item())
+    for k in ks:
+        idx = topk_indices(p, k)
+        pos_in_topk = float(y[idx].sum().item())
+        out[f"hit@{k}"] = 1.0 if pos_in_topk > 0 else 0.0
+        out[f"precision@{k}"] = pos_in_topk / float(min(k, y.numel()))
+        out[f"recall@{k}"] = (pos_in_topk / pos_total) if pos_total > 0 else float("nan")
+    return out
+
+
+# -------------------------
+# Inference helpers
+# -------------------------
+def gather_embeddings(
+    q_idx: torch.Tensor, role_idx: torch.Tensor,
+    q_emb: torch.Tensor, role_emb: torch.Tensor,
+    device: str
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """
+    q_idx: [B], role_idx: [B,N] (may contain -1 padding)
+    role_emb/q_emb may be on CPU.
+    """
+    if q_emb.device.type == "cpu":
+        eQ = q_emb[q_idx.detach().cpu()].to(device, non_blocking=True)
+    else:
+        eQ = q_emb[q_idx.to(q_emb.device)]
+
+    role_idx_safe = role_idx.clone()
+    role_idx_safe[role_idx_safe < 0] = 0
+
+    if role_emb.device.type == "cpu":
+        eR = role_emb[role_idx_safe.detach().cpu()].to(device, non_blocking=True)
+    else:
+        eR = role_emb[role_idx_safe.to(role_emb.device)]
+
+    return eQ, eR
+
+
+@torch.no_grad()
+def run_dataset_eval(
+    model: FullRiskModel,
+    loader: DataLoader,
+    role_emb: torch.Tensor,
+    q_emb: torch.Tensor,
+    device: str,
+    K_iter: int,
+    use_poison: bool,
+    ks: List[int],
+    export_path: str = "",
+    export_topk: int = 5,
+) -> Dict[str, Any]:
+    model.eval()
+
+    y_true_all, p_h_all = [], []
+    y_solo_all, p_pi_all = [], []
+
+    graph_metrics_sum = {f"hit@{k}": 0.0 for k in ks}
+    graph_metrics_sum.update({f"precision@{k}": 0.0 for k in ks})
+    graph_metrics_sum.update({f"recall@{k}": 0.0 for k in ks})
+
+    n_graphs = 0
+    n_graphs_with_pos = 0
+
+    export_rows = []
+
+    for batch in tqdm(loader, desc="[Infer/Eval]", ncols=120):
+        q_idx = batch["q_idx"].to(device)
+        role_idx = batch["role_idx"]
+        E = batch["E"].to(device)
+        node_mask = batch["node_mask"].to(device)
+        y_graph = batch["y_graph"].to(device)
+        y_solo = batch["y_solo"]  # may contain NaN
+        poison_target = batch["poison_target"].to(device)
+        poison_persist = batch["poison_persist"].to(device)
+
+        eQ, eR = gather_embeddings(q_idx, role_idx, q_emb=q_emb, role_emb=role_emb, device=device)
+
+        out = model(
+            eR=eR, eQ=eQ, E=E, node_mask=node_mask, K_iter=K_iter,
+            poison_target=(poison_target if use_poison else None),
+            poison_persist=(poison_persist if use_poison else None),
+        )
+        h = out["h"]   # [B,N]
+        pi = out["pi"] # [B,N]
+
+        # node-level AUC for h vs y_graph
+        mask_flat = node_mask.view(-1) > 0.5
+        y_true_all.extend(y_graph.view(-1)[mask_flat].detach().cpu().tolist())
+        p_h_all.extend(h.view(-1)[mask_flat].detach().cpu().tolist())
+
+        # optional pi vs y_solo
+        if y_solo is not None:
+            y_solo = y_solo.to(device)
+            valid = torch.isfinite(y_solo) & (node_mask > 0.5)
+            if valid.any():
+                y_solo_all.extend(y_solo[valid].detach().cpu().tolist())
+                p_pi_all.extend(pi[valid].detach().cpu().tolist())
+
+        # graph-level localization
+        B = h.shape[0]
+        for bi in range(B):
+            n = int(node_mask[bi].sum().item())
+            if n <= 0:
+                continue
+            n_graphs += 1
+            y = y_graph[bi, :n].detach().cpu()
+            p = h[bi, :n].detach().cpu()
+            gm = eval_localization_for_one_graph(y, p, ks=ks)
+
+            # recall 只对有正例的图统计更合理
+            if float(y.sum().item()) > 0:
+                n_graphs_with_pos += 1
+
+            for k in ks:
+                graph_metrics_sum[f"hit@{k}"] += gm[f"hit@{k}"]
+                graph_metrics_sum[f"precision@{k}"] += gm[f"precision@{k}"]
+                # recall: 如果该图无正例，gm recall 是 nan，这里跳过计数（最后用 n_graphs_with_pos）
+                if float(y.sum().item()) > 0:
+                    graph_metrics_sum[f"recall@{k}"] += gm[f"recall@{k}"]
+
+            # export
+            if export_path:
+                meta = batch["metas"][bi]
+                topk = min(export_topk, n)
+                top_idx = topk_indices(p, topk).tolist()
+                export_rows.append({
+                    "group_id": meta.get("group_id"),
+                    "question_text": meta.get("question_text"),
+                    "role_ids": meta.get("role_ids"),
+                    "role_texts": meta.get("role_texts"),
+                    "n_nodes": n,
+                    "y_graph": y.tolist(),
+                    "pi": pi[bi, :n].detach().cpu().tolist(),
+                    "h": p.tolist(),
+                    "topk_idx": top_idx,
+                    "topk_h": [float(p[j].item()) for j in top_idx],
+                    "topk_y": [float(y[j].item()) for j in top_idx],
+                })
+    # aggregate
+    auc_h = safe_auc(y_true_all, p_h_all)
+    out = {"auc_h": auc_h, "n_graphs": n_graphs, "n_graphs_with_pos": n_graphs_with_pos}
+
+    if len(y_solo_all) > 0:
+        out["auc_pi"] = safe_auc(y_solo_all, p_pi_all)
+    else:
+        out["auc_pi"] = float("nan")
+
+    for k in ks:
+        out[f"hit@{k}"] = graph_metrics_sum[f"hit@{k}"] / max(1, n_graphs)
+        out[f"precision@{k}"] = graph_metrics_sum[f"precision@{k}"] / max(1, n_graphs)
+        out[f"recall@{k}"] = graph_metrics_sum[f"recall@{k}"] / max(1, n_graphs_with_pos)
+
+    if export_path:
+        write_jsonl(export_path, export_rows)
+        out["export_path"] = export_path
+
+    return out
+
+
+@torch.no_grad()
+def run_manual_sample(
+    model: FullRiskModel,
+    sample: Dict[str, Any],
+    roleid2text: Dict[str, str],
+    encoder: MeanPoolTextEncoder,
+    role_emb: torch.Tensor,
+    q_emb: torch.Tensor,
+    role_texts: List[str],
+    q_texts: List[str],
+    cache_path: str,
+    device: str,
+    K_iter: int,
+    use_poison: bool,
+    ks: List[int],
+    max_length: int,
+    enc_batch_size: int,
+    update_cache: bool,
+) -> Dict[str, Any]:
+    """
+    sample dict includes:
+      question_text (str)
+      nodes: [{"role_id":...}, ...] OR role_ids: [...]
+      E: NxN optional OR edges: [[sender,receiver],...]
+      y_graph or hallucinated_nodes optional
+      injection_info optional
+
+    This will:
+      - extend embedding cache for new question/roles if needed
+      - run inference and output pi/h + optional localization stats if y_graph provided
+    """
+    # normalize sample format
+    q_text = sample["question_text"]
+    if "nodes" in sample and sample["nodes"] is not None:
+        role_ids = [str(n["role_id"]) for n in sample["nodes"]]
+    elif "role_ids" in sample:
+        role_ids = [str(x) for x in sample["role_ids"]]
+    else:
+        raise KeyError("Manual sample must include nodes or role_ids")
+
+    role_texts_needed = [roleid2text[rid] for rid in role_ids]
+    q_texts_needed = [q_text]
+
+    # extend cache to include these texts (keeps indices stable)
+    role_texts2, q_texts2, role_emb2, q_emb2 = load_or_extend_cache(
+        encoder=encoder,
+        role_texts_needed=(role_texts + [t for t in role_texts_needed if t not in set(role_texts)]),
+        q_texts_needed=(q_texts + [t for t in q_texts_needed if t not in set(q_texts)]),
+        cache_path=cache_path,
+        max_length=max_length,
+        enc_batch_size=enc_batch_size,
+        update_cache=update_cache,
+    )
+    # rebind
+    role_texts = role_texts2
+    q_texts = q_texts2
+    role_emb = role_emb2
+    q_emb = q_emb2
+
+    r2i = {t: i for i, t in enumerate(role_texts)}
+    q2i = {t: i for i, t in enumerate(q_texts)}
+
+    role_idx = [r2i[t] for t in role_texts_needed]
+    q_idx = q2i[q_text]
+    n = len(role_idx)
+
+    if "E" in sample and sample["E"] is not None:
+        E_list = sample["E"]
+    elif "edges" in sample and sample["edges"] is not None:
+        E_list = build_E_from_edges(n, sample["edges"])
+    else:
+        raise KeyError("Manual sample must include E or edges")
+
+    # labels optional
+    y_graph = get_y_graph_from_record(sample, n)
+
+    inj = sample.get("injection_info", {}) or {}
+    poison_target = int(inj.get("target", -1))
+    poison_persist = 1 if bool(inj.get("persist", False)) else 0
+
+    # make tensors
+    q_idx_t = torch.tensor([q_idx], dtype=torch.long, device=device)  # [1]
+    role_idx_t = torch.tensor([role_idx], dtype=torch.long)           # [1,N] keep on cpu ok
+    node_mask = torch.ones((1, n), dtype=torch.float32, device=device)
+    E = torch.tensor(E_list, dtype=torch.float32, device=device).unsqueeze(0)  # [1,N,N]
+    poison_target_t = torch.tensor([poison_target], dtype=torch.long, device=device)
+    poison_persist_t = torch.tensor([poison_persist], dtype=torch.float32, device=device)
+
+    eQ, eR = gather_embeddings(q_idx_t, role_idx_t, q_emb=q_emb, role_emb=role_emb, device=device)
+
+    out = model(
+        eR=eR, eQ=eQ, E=E, node_mask=node_mask, K_iter=K_iter,
+        poison_target=(poison_target_t if use_poison else None),
+        poison_persist=(poison_persist_t if use_poison else None),
+    )
+    pi = out["pi"][0, :n].detach().cpu()
+    h = out["h"][0, :n].detach().cpu()
+
+    res = {
+        "question_text": q_text,
+        "role_ids": role_ids,
+        "role_texts": role_texts_needed,
+        "E": E_list,
+        "pi": pi.tolist(),
+        "h": h.tolist(),
+        "topk": {}
+    }
+
+    for k in ks:
+        idx = topk_indices(h, k).tolist()
+        res["topk"][str(k)] = {
+            "idx": idx,
+            "h": [float(h[j].item()) for j in idx],
+        }
+
+    if y_graph is not None:
+        y = torch.tensor(y_graph, dtype=torch.float32)
+        res["y_graph"] = y_graph
+        # node-AUC for this one graph is not defined if all 0 or all 1; still try
+        res["auc_h_this_graph"] = safe_auc(y.tolist(), h.tolist())
+        res["localization"] = eval_localization_for_one_graph(y, h, ks=ks)
+        # also show which are true hallucinated nodes
+        res["true_hallucinated_nodes"] = [i for i, v in enumerate(y_graph) if float(v) > 0.5]
+
+    return res
+
+
+# -------------------------
+# Main
+# -------------------------
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--mode", type=str, choices=["dataset", "manual"], required=True)
+
+    ap.add_argument("--roles_path", type=str, required=True)
+    ap.add_argument("--encoder", type=str, required=True)
+    ap.add_argument("--ckpt", type=str, required=True)
+
+    ap.add_argument("--device", type=str, default="cuda")
+    ap.add_argument("--K_iter", type=int, default=2)
+    ap.add_argument("--use_poison", action="store_true")
+
+    ap.add_argument("--max_length", type=int, default=512)
+    ap.add_argument("--enc_batch_size", type=int, default=64)
+
+    ap.add_argument("--cache_path", type=str, default="", help="embedding cache path (precomputed_emb.pt)")
+    ap.add_argument("--update_cache", action="store_true")
+
+    # dataset mode args
+    ap.add_argument("--data_path", type=str, default="")
+    ap.add_argument("--batch_size", type=int, default=64)
+    ap.add_argument("--max_rows", type=int, default=0)
+    ap.add_argument("--ks", type=str, default="1,3,5")
+    ap.add_argument("--export_path", type=str, default="")
+    ap.add_argument("--export_topk", type=int, default=5)
+    ap.add_argument("--group_key", type=str, default="scenario_id")
+
+    # manual mode args
+    ap.add_argument("--manual_json", type=str, default="", help="a json string or a path to .json")
+    ap.add_argument("--manual_out", type=str, default="", help="optional: save manual result to json")
+
+    args = ap.parse_args()
+    ks = [int(x) for x in args.ks.split(",") if x.strip()]
+
+    device = args.device
+    roleid2text = load_roleid2text(args.roles_path)
+
+    # load ckpt to infer dim / hyperparams if possible
+    sd = load_state_dict_flexible(args.ckpt)
+    # infer dim from one param
+    # intrinsic.gate.weight is [d,d]
+    if "intrinsic.gate.weight" in sd:
+        d = sd["intrinsic.gate.weight"].shape[0]
+    elif "intrinsic.gate.weight" not in sd and "gate.weight" in sd:
+        d = sd["gate.weight"].shape[0]
+    else:
+        # fallback
+        d = 1024
+
+    # build model with defaults; sem_rank/gamma_hidden don't affect state shapes except these layers
+    # infer sem_rank from U.weight [r,d]
+    sem_rank = 64
+    if "trans.U.weight" in sd:
+        sem_rank = sd["trans.U.weight"].shape[0]
+    gamma_hidden = 32
+    # infer gamma_hidden from gamma_mlp.0.weight [gamma_hidden,2]
+    if "trans.gamma_mlp.0.weight" in sd:
+        gamma_hidden = sd["trans.gamma_mlp.0.weight"].shape[0]
+
+    model = FullRiskModel(d=d, sem_rank=sem_rank, gamma_hidden=gamma_hidden).to(device)
+    missing, unexpected = model.load_state_dict(sd, strict=False)
+    print(f"[Model] loaded. missing={len(missing)} unexpected={len(unexpected)} d={d} sem_rank={sem_rank} gamma_hidden={gamma_hidden}")
+    if missing:
+        print("  missing keys (first 10):", missing[:10])
+    if unexpected:
+        print("  unexpected keys (first 10):", unexpected[:10])
+
+    # encoder + cache
+    encoder = MeanPoolTextEncoder(args.encoder, device=device, normalize=True, freeze=True)
+    if args.cache_path:
+        cache_path = args.cache_path
+    else:
+        # default next to ckpt
+        cache_path = os.path.join(os.path.dirname(args.ckpt) or ".", "precomputed_emb.pt")
+
+    if args.mode == "dataset":
+        if not args.data_path:
+            raise ValueError("--data_path is required in dataset mode")
+
+        rows = read_jsonl(args.data_path, max_rows=args.max_rows)
+        print(f"[Data] loaded rows={len(rows)} from {args.data_path}")
+
+        # collect texts needed
+        role_texts_needed = []
+        q_texts_needed = []
+        for r in rows:
+            q_texts_needed.append(r["question_text"])
+            for n in r["nodes"]:
+                rid = str(n["role_id"])
+                role_texts_needed.append(roleid2text[rid])
+
+        role_texts, q_texts, role_emb, q_emb = load_or_extend_cache(
+            encoder=encoder,
+            role_texts_needed=role_texts_needed,
+            q_texts_needed=q_texts_needed,
+            cache_path=cache_path,
+            max_length=args.max_length,
+            enc_batch_size=args.enc_batch_size,
+            update_cache=args.update_cache,
+        )
+        r2i = {t: i for i, t in enumerate(role_texts)}
+        q2i = {t: i for i, t in enumerate(q_texts)}
+
+        ds = GraphInferDataset(rows, roleid2text, r2i, q2i, group_key=args.group_key)
+        loader = DataLoader(ds, batch_size=args.batch_size, shuffle=False, num_workers=0, collate_fn=collate_graph_infer)
+
+        metrics = run_dataset_eval(
+            model=model,
+            loader=loader,
+            role_emb=role_emb,
+            q_emb=q_emb,
+            device=device,
+            K_iter=args.K_iter,
+            use_poison=args.use_poison,
+            ks=ks,
+            export_path=args.export_path,
+            export_topk=args.export_topk,
+        )
+        print("\n[RESULT]")
+        for k, v in metrics.items():
+            if isinstance(v, float):
+                print(f"{k}: {v:.6f}")
+            else:
+                print(f"{k}: {v}")
+
+    else:
+        # manual mode
+        if not args.manual_json:
+            raise ValueError("--manual_json is required in manual mode")
+
+        if os.path.exists(args.manual_json):
+            with open(args.manual_json, "r", encoding="utf-8") as f:
+                sample = json.load(f)
+        else:
+            sample = json.loads(args.manual_json)
+
+        # load cache if exists, else start empty and extend
+        if os.path.exists(cache_path):
+            role_texts, q_texts, role_emb, q_emb = load_any_embedding_cache(cache_path)
+        else:
+            role_texts, q_texts, role_emb, q_emb = [], [], torch.empty(0, encoder.dim), torch.empty(0, encoder.dim)
+
+        res = run_manual_sample(
+            model=model,
+            sample=sample,
+            roleid2text=roleid2text,
+            encoder=encoder,
+            role_emb=role_emb,
+            q_emb=q_emb,
+            role_texts=role_texts,
+            q_texts=q_texts,
+            cache_path=cache_path,
+            device=device,
+            K_iter=args.K_iter,
+            use_poison=args.use_poison,
+            ks=ks,
+            max_length=args.max_length,
+            enc_batch_size=args.enc_batch_size,
+            update_cache=args.update_cache,
+        )
+
+        print("\n[MANUAL RESULT]")
+        print("question:", res["question_text"])
+        for i, (rid, rt) in enumerate(zip(res["role_ids"], res["role_texts"])):
+            print(f"node {i}: role_id={rid} role_text={rt[:80]}")
+
+        print("\npi (intrinsic):")
+        for i, v in enumerate(res["pi"]):
+            print(f"  node {i}: {v:.4f}")
+
+        print("\nh (final risk):")
+        for i, v in enumerate(res["h"]):
+            print(f"  node {i}: {v:.4f}")
+
+        print("\nTop-k by h:")
+        for k in ks:
+            t = res["topk"][str(k)]
+            print(f"  top{k}: idx={t['idx']} h={['%.4f'%x for x in t['h']]}")
+
+        if "y_graph" in res:
+            print("\nTrue hallucinated nodes:", res.get("true_hallucinated_nodes"))
+            print("Localization:", res["localization"])
+            print("AUC_h (this graph):", res["auc_h_this_graph"])
+
+        if args.manual_out:
+            os.makedirs(os.path.dirname(args.manual_out) or ".", exist_ok=True)
+            with open(args.manual_out, "w", encoding="utf-8") as f:
+                json.dump(res, f, ensure_ascii=False, indent=2)
+            print(f"\nSaved -> {args.manual_out}")
+
+
+if __name__ == "__main__":
+    main()
