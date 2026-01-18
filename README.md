@@ -17,9 +17,6 @@ To summarize, the key contributions of this work are:
 - We present HalluProp, a propagation-aware hallucination inference framework that collectively models intra- and inter-agent risks, enabling end-to-end differentiable graph-based inference via a Noisy-OR formulation.
 - Extensive experiments show that HalluProp detects potential hallucinations without multi-round execution, achieving state-of-the-art performance.
 
-<p align="center">
-  <img src="HalluProp.pdf" width="900"/>
-</p>
 
 ## Code Specification
 
