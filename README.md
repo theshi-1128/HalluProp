@@ -67,6 +67,7 @@ python infer_and_eval.py \
 
 
 3. Apply intervention
+
 **A) Pruning：**
 ```bash
 python apply_intervention.py \
@@ -93,6 +94,7 @@ python apply_intervention.py \
 ```
 
 4. Evaluate results after intervention
+
 **A) Pruning：**
 ```bash
 python eval_intervention.py \
