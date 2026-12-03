@@ -18,9 +18,6 @@ from embedding_cache import atomic_torch_save, encoder_metadata, load_or_compute
 from workflow_utils import validate_node_labels
 
 
-# -------------------------
-# Utils
-# -------------------------
 def set_seed(seed: int):
     random.seed(seed)
     torch.manual_seed(seed)
@@ -66,11 +63,8 @@ def flat_auc(y_true: List[float], y_prob: List[float]) -> float:
 
 def masked_bce_prob(pred_prob: torch.Tensor, y: torch.Tensor, node_mask: torch.Tensor,
                     pos_weight: float = 0.0, eps: float = 1e-6) -> torch.Tensor:
-    """
-    pred_prob,y,node_mask: [B,N]
-    """
     p = pred_prob.clamp(eps, 1 - eps)
-    loss = -(y * torch.log(p) + (1 - y) * torch.log(1 - p))  # [B,N]
+    loss = -(y * torch.log(p) + (1 - y) * torch.log(1 - p))
     if pos_weight and pos_weight > 0:
         loss = loss * (y * pos_weight + (1 - y))
     loss = loss * node_mask
@@ -99,9 +93,6 @@ def load_state_dict_flexible(path: str) -> Dict[str, torch.Tensor]:
     return cleaned
 
 
-# -------------------------
-# roles: role_id -> role_text
-# -------------------------
 def load_roleid2text(roles_path: str) -> Dict[str, str]:
     rows = read_jsonl(roles_path, max_rows=0)
     m = {}
@@ -128,9 +119,6 @@ def get_record_y_solo(rec: Dict[str, Any]) -> List[float]:
     raise KeyError("Missing y_solo in record")
 
 
-# -------------------------
-# Encoder (frozen): mean pooling
-# -------------------------
 class MeanPoolTextEncoder(nn.Module):
     def __init__(self, model_name: str, device: str, normalize: bool = True, freeze: bool = True):
         super().__init__()
@@ -160,8 +148,8 @@ class MeanPoolTextEncoder(nn.Module):
                 chunk, padding=True, truncation=True, max_length=max_length, return_tensors="pt"
             ).to(self.device)
             out = self.model(**batch)
-            last_hidden = out.last_hidden_state                       # [B,T,H]
-            attn = batch["attention_mask"].unsqueeze(-1).float()      # [B,T,1]
+            last_hidden = out.last_hidden_state
+            attn = batch["attention_mask"].unsqueeze(-1).float()
             summed = (last_hidden * attn).sum(dim=1)
             denom = attn.sum(dim=1).clamp(min=1.0)
             emb = summed / denom
@@ -187,9 +175,6 @@ def precompute_embeddings(
     return role_emb, q_emb
 
 
-# -------------------------
-# Data indexing
-# -------------------------
 @dataclass
 class GraphIndexedSample:
     group_id: str
@@ -214,11 +199,6 @@ def build_indices_from_graph_rows(
     roleid2text: Dict[str, str],
     group_key: str = "scenario_id",
 ) -> Tuple[List[GraphIndexedSample], List[SoloIndexedSample], List[str], List[str]]:
-    """
-    Build stable vocabs on ALL rows:
-      role vocab key: role_id (string)
-      role text used only for embedding precompute.
-    """
     role2idx: Dict[str, int] = {}
     q2idx: Dict[str, int] = {}
 
@@ -281,7 +261,6 @@ def build_indices_from_graph_rows(
                 group_id=gid, q_idx=q_idx, role_idx=role_idx, y_solo=y_solo
             )
 
-    # unique roles are role_text aligned with role2idx index order
     unique_roles = [None] * len(role2idx)
     for rid, i in role2idx.items():
         unique_roles[i] = roleid2text[rid]
@@ -377,9 +356,6 @@ def collate_solo(batch: List[Dict[str, Any]]) -> Dict[str, torch.Tensor]:
     return {"q_idx": q_idx, "role_idx": role_idx, "y_solo": y_solo, "node_mask": node_mask}
 
 
-# -------------------------
-# Intrinsic risk module
-# -------------------------
 class IntrinsicRiskModel(nn.Module):
     def __init__(self, d: int):
         super().__init__()
@@ -392,10 +368,6 @@ class IntrinsicRiskModel(nn.Module):
         nn.init.zeros_(self.gate.bias)
 
     def forward(self, eR: torch.Tensor, eQ: torch.Tensor) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
-        """
-        eR: [B,N,d], eQ: [B,d]
-        return pi [B,N], aux {kappa,rho,g}
-        """
         B, N, d = eR.shape
         eQn = eQ.unsqueeze(1).expand(B, N, d)
         x = eR * eQn
@@ -412,7 +384,7 @@ class IntrinsicRiskModel(nn.Module):
 
     @staticmethod
     def orth_loss(kappa: torch.Tensor, rho: torch.Tensor, node_mask: Optional[torch.Tensor] = None) -> torch.Tensor:
-        dot = (kappa * rho).sum(dim=-1)  # [B,N]
+        dot = (kappa * rho).sum(dim=-1)
         loss = dot ** 2
         if node_mask is not None:
             loss = loss * node_mask.float()
@@ -421,15 +393,7 @@ class IntrinsicRiskModel(nn.Module):
         return loss.mean()
 
 
-# -------------------------
-# Topology (degrees) -> z-score within graph (masked)
-# E[i,j]=1 means j->i
-# -------------------------
 def graph_zscore(x: torch.Tensor, node_mask: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
-    """
-    x: [B,N], node_mask: [B,N]
-    return z-scored x per graph, masked.
-    """
     m = node_mask.float()
     denom = m.sum(dim=1, keepdim=True).clamp(min=1.0)
     mean = (x * m).sum(dim=1, keepdim=True) / denom
@@ -439,16 +403,10 @@ def graph_zscore(x: torch.Tensor, node_mask: torch.Tensor, eps: float = 1e-6) ->
     return z * m
 
 def compute_degree_features(E: torch.Tensor, node_mask: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-    """
-    Return z_out, z_in: [B,N]
-    out-degree of sender j = sum over receivers i => column sum => E.sum(dim=1)
-    in-degree  of receiver i = sum over senders j => row sum    => E.sum(dim=2)
-    """
     E = E.float()
-    k_out = E.sum(dim=1)  # [B,N] sender's outgoing edges (column sum)
-    k_in  = E.sum(dim=2)  # [B,N] receiver's incoming edges (row sum)
+    k_out = E.sum(dim=1)
+    k_in  = E.sum(dim=2)
 
-    # log1p to stabilize heavy tails then zscore
     k_out = torch.log1p(k_out)
     k_in = torch.log1p(k_in)
 
@@ -457,11 +415,6 @@ def compute_degree_features(E: torch.Tensor, node_mask: torch.Tensor) -> Tuple[t
     return z_out, z_in
 
 
-# -------------------------
-# Transmission module with multiplicative amplification
-# t_{j->i} = sigmoid( gamma_{ij} * sem_logit_{ij} + b_t ) * E[i,j]
-# gamma_{ij} = 1 + softplus( MLP([z_out(j), z_in(i)]) )
-# -------------------------
 class MultiplicativeTransmissionModel(nn.Module):
     def __init__(self, d: int, sem_rank: int = 64, gamma_hidden: int = 32):
         super().__init__()
@@ -469,8 +422,8 @@ class MultiplicativeTransmissionModel(nn.Module):
         if self.sem_rank <= 0:
             raise ValueError("sem_rank must be > 0 for low-rank semantic bilinear in this implementation.")
 
-        self.U = nn.Linear(d, self.sem_rank, bias=False)  # sender kappa -> r
-        self.V = nn.Linear(d, self.sem_rank, bias=False)  # receiver rho -> r
+        self.U = nn.Linear(d, self.sem_rank, bias=False)
+        self.V = nn.Linear(d, self.sem_rank, bias=False)
 
         self.gamma_mlp = nn.Sequential(
             nn.Linear(2, gamma_hidden),
@@ -480,29 +433,20 @@ class MultiplicativeTransmissionModel(nn.Module):
         self.b_t = nn.Parameter(torch.zeros(1))
 
     def forward(self, kappa: torch.Tensor, rho: torch.Tensor, E: torch.Tensor, node_mask: torch.Tensor) -> torch.Tensor:
-        """
-        kappa,rho: [B,N,d]
-        E: [B,N,N] where E[i,j]=1 means j->i
-        node_mask: [B,N]
-        Return T: [B,N,N] aligned with E (receiver i, sender j)
-        """
         B, N, _ = kappa.shape
         E = E.float()
 
-        # semantic logit sem[i,j] = dot( V(rho_i), U(kappa_j) )
-        ku = self.U(kappa)            # [B,N,r] (sender)
-        rv = self.V(rho)              # [B,N,r] (receiver)
-        sem = torch.bmm(rv, ku.transpose(1, 2))  # [B,N(receiver),N(sender)]
+        ku = self.U(kappa)
+        rv = self.V(rho)
+        sem = torch.bmm(rv, ku.transpose(1, 2))
 
-        # gamma features based on degrees
-        z_out, z_in = compute_degree_features(E, node_mask=node_mask)  # [B,N], [B,N]
-        # pair feature [z_out(j), z_in(i)]
-        feat_j = z_out.unsqueeze(1).expand(B, N, N)  # receiver dim expanded
-        feat_i = z_in.unsqueeze(2).expand(B, N, N)   # sender dim expanded
-        pair = torch.stack([feat_j, feat_i], dim=-1) # [B,N,N,2]
+        z_out, z_in = compute_degree_features(E, node_mask=node_mask)
+        feat_j = z_out.unsqueeze(1).expand(B, N, N)
+        feat_i = z_in.unsqueeze(2).expand(B, N, N)
+        pair = torch.stack([feat_j, feat_i], dim=-1)
 
-        gamma_logits = self.gamma_mlp(pair).squeeze(-1)   # [B,N,N]
-        gamma = 1.0 + F.softplus(gamma_logits)            # >= 1
+        gamma_logits = self.gamma_mlp(pair).squeeze(-1)
+        gamma = 1.0 + F.softplus(gamma_logits)
 
         logit = gamma * sem + self.b_t
         T = torch.sigmoid(logit) * E
@@ -510,17 +454,14 @@ class MultiplicativeTransmissionModel(nn.Module):
         return T
 
 
-# -------------------------
-# Noisy-OR propagation
-# -------------------------
 def noisy_or_propagation(
-    pi: torch.Tensor,          # [B,N]
-    T: torch.Tensor,           # [B,N,N] receiver i, sender j
-    E: torch.Tensor,           # [B,N,N]
+    pi: torch.Tensor,
+    T: torch.Tensor,
+    E: torch.Tensor,
     K_iter: int,
     node_mask: torch.Tensor,
-    poison_target: Optional[torch.Tensor] = None,   # [B], -1 for none
-    poison_persist: Optional[torch.Tensor] = None,  # [B] float/bool 0/1
+    poison_target: Optional[torch.Tensor] = None,
+    poison_persist: Optional[torch.Tensor] = None,
     eps: float = 1e-6,
 ) -> torch.Tensor:
     B, N = pi.shape
@@ -535,10 +476,9 @@ def noisy_or_propagation(
             h[idx[valid], poison_target[valid]] = 1.0 - eps
 
     for _ in range(int(K_iter)):
-        # msg[i,j] = E[i,j] * T[i,j] * h_j
-        msg = E * T * h.unsqueeze(1)  # h_j broadcast to receiver dimension
+        msg = E * T * h.unsqueeze(1)
         one_minus = (1.0 - msg).clamp(eps, 1.0)
-        prod = torch.exp(torch.log(one_minus).sum(dim=-1))  # product over sender j -> [B,N]
+        prod = torch.exp(torch.log(one_minus).sum(dim=-1))
         h = 1.0 - (1.0 - pi) * prod
         h = h.clamp(eps, 1 - eps) * node_mask.float()
 
@@ -553,9 +493,6 @@ def noisy_or_propagation(
     return h
 
 
-# -------------------------
-# Full model
-# -------------------------
 class FullRiskModel(nn.Module):
     def __init__(self, d: int, sem_rank: int = 64, gamma_hidden: int = 32):
         super().__init__()
@@ -572,9 +509,6 @@ class FullRiskModel(nn.Module):
         return {"pi": pi, "h": h, "T": T, "kappa": aux["kappa"], "rho": aux["rho"], "gate": aux["g"]}
 
 
-# -------------------------
-# Init intrinsic from ckpt (intrinsic-only or full-model)
-# -------------------------
 def load_intrinsic_init(model: FullRiskModel, init_path: str):
     if not init_path:
         return
@@ -586,14 +520,11 @@ def load_intrinsic_init(model: FullRiskModel, init_path: str):
     print(f"[Init] loaded complete intrinsic state from {init_path}")
 
 
-# -------------------------
-# Eval
-# -------------------------
 @torch.no_grad()
 def evaluate_stage1(
     model: FullRiskModel,
-    role_emb: torch.Tensor,   # [R,d] cpu or gpu
-    q_emb: torch.Tensor,      # [Q,d]
+    role_emb: torch.Tensor,
+    q_emb: torch.Tensor,
     loader: DataLoader,
     device: str,
     lambda_orth: float,
@@ -609,7 +540,6 @@ def evaluate_stage1(
         y_solo = batch["y_solo"].to(device)
         node_mask = batch["node_mask"].to(device)
 
-        # lookup embeddings
         eQ = q_emb[q_idx.cpu()].to(device, non_blocking=True) if q_emb.device.type == "cpu" else q_emb[q_idx].to(device)
         role_idx_safe = role_idx.clone()
         role_idx_safe[role_idx_safe < 0] = 0
@@ -714,9 +644,6 @@ def evaluate_stage2(
     }
 
 
-# -------------------------
-# Train entry
-# -------------------------
 def main():
     ap = argparse.ArgumentParser()
 
@@ -729,12 +656,10 @@ def main():
     ap.add_argument("--val_ratio", type=float, default=0.1)
     ap.add_argument("--group_key", type=str, default="scenario_id")
 
-    # run control
     ap.add_argument("--run_stage1", action="store_true")
     ap.add_argument("--run_stage2", action="store_true")
     ap.add_argument("--init_intrinsic_ckpt", type=str, default="")
 
-    # encoder
     ap.add_argument("--encoder", type=str, default="bert-base-uncased")
     ap.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     ap.add_argument("--max_length", type=int, default=512)
@@ -743,39 +668,32 @@ def main():
     ap.add_argument("--precompute_cache", type=str, default="")
     ap.add_argument("--emb_on_gpu", action="store_true", help="put role/q embedding banks on GPU (if fits)")
 
-    # model
     ap.add_argument("--sem_rank", type=int, default=64)
     ap.add_argument("--gamma_hidden", type=int, default=32)
     ap.add_argument("--K_iter", type=int, default=2)
 
-    # stage1
     ap.add_argument("--stage1_epochs", type=int, default=10)
     ap.add_argument("--stage1_lr", type=float, default=2e-3)
     ap.add_argument("--stage1_weight_decay", type=float, default=0.01)
 
-    # stage2
     ap.add_argument("--stage2_epochs", type=int, default=20)
     ap.add_argument("--stage2_lr", type=float, default=2e-3)
     ap.add_argument("--stage2_weight_decay", type=float, default=0.01)
     ap.add_argument("--freeze_intrinsic", action="store_true")
 
-    # general
     ap.add_argument("--batch_size", type=int, default=64)
     ap.add_argument("--grad_clip", type=float, default=1.0)
     ap.add_argument("--warmup_ratio", type=float, default=0.05)
     ap.add_argument("--amp", action="store_true")
 
-    # losses / constraints
     ap.add_argument("--lambda_anchor", type=float, default=1.0)
     ap.add_argument("--lambda_orth", type=float, default=0.0)
     ap.add_argument("--pos_weight_graph", type=float, default=0.0)
     ap.add_argument("--pos_weight_anchor", type=float, default=0.0)
 
-    # poison handling
     ap.add_argument("--use_poison", "--use-poison", action="store_true", default=False,
                     help="opt in to using known injection targets as fixed high-risk sources")
 
-    # logging / saving
     ap.add_argument("--log_every", type=int, default=50)
     ap.add_argument("--save_last", action="store_true")
     ap.add_argument("--save_best_metric", type=str, default="loss",
@@ -793,9 +711,6 @@ def main():
 
     device = args.device
 
-    # -------------------------
-    # Load data
-    # -------------------------
     rows = read_jsonl(args.graph_data, max_rows=args.max_rows)
     print(f"[Data] loaded rows={len(rows)} from {args.graph_data}")
 
@@ -805,7 +720,6 @@ def main():
     roleid2text = load_roleid2text(args.roles_path)
     print(f"[Roles] loaded roleid2text size={len(roleid2text)}")
 
-    # Build stable vocabs + indexed samples on ALL rows
     graph_samples_all, solo_samples_all, unique_roles, unique_qs = build_indices_from_graph_rows(
         rows=rows, roleid2text=roleid2text, group_key=args.group_key
     )
@@ -828,9 +742,6 @@ def main():
           f"solo_train={len(solo_train)} solo_val={len(solo_val)}")
     print(f"[Vocab] unique_roles={len(unique_roles)} unique_qs={len(unique_qs)}")
 
-    # -------------------------
-    # Dataloaders
-    # -------------------------
     graph_train_loader = DataLoader(
         GraphDataset(graph_train),
         batch_size=args.batch_size, shuffle=True, num_workers=0,
@@ -852,9 +763,6 @@ def main():
         collate_fn=collate_solo, pin_memory=True,
     )
 
-    # -------------------------
-    # Encoder + embedding banks
-    # -------------------------
     encoder = MeanPoolTextEncoder(args.encoder, device=device, normalize=True, freeze=True)
     d = encoder.dim
     print(f"[Encoder] {args.encoder} dim={d}")
@@ -878,7 +786,6 @@ def main():
     if role_emb.shape[1] != d or q_emb.shape[1] != d:
         raise RuntimeError(f"Embedding dim mismatch: role_emb {role_emb.shape}, q_emb {q_emb.shape}, encoder dim {d}")
 
-    # optionally move embedding banks to GPU
     if args.emb_on_gpu:
         role_emb = role_emb.to(device)
         q_emb = q_emb.to(device)
@@ -887,12 +794,8 @@ def main():
         role_emb = role_emb.cpu()
         q_emb = q_emb.cpu()
 
-    # -------------------------
-    # Model
-    # -------------------------
     model = FullRiskModel(d=d, sem_rank=args.sem_rank, gamma_hidden=args.gamma_hidden).to(device)
 
-    # If stage2-only and we have intrinsic init, load it here
     if args.init_intrinsic_ckpt:
         initial = torch.load(args.init_intrinsic_ckpt, map_location="cpu", weights_only=True)
         initial_metadata = initial.get("encoder_metadata") if isinstance(initial, dict) else None
@@ -900,25 +803,17 @@ def main():
             raise ValueError("Intrinsic checkpoint encoder settings differ from the selected encoder")
         load_intrinsic_init(model, args.init_intrinsic_ckpt)
 
-    # AMP
     use_amp = bool(args.amp and str(device).startswith("cuda"))
     scaler = torch.cuda.amp.GradScaler(enabled=use_amp)
 
-    # Scheduler helper
     from transformers import get_cosine_schedule_with_warmup
 
     def gather_embeddings(batch_q_idx: torch.Tensor, batch_role_idx: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-        """
-        Return eQ: [B,d], eR: [B,N,d]
-        Handles CPU/GPU embedding banks and padding role_idx=-1.
-        """
-        # q embeddings
         if q_emb.device.type == "cpu":
             eQ = q_emb[batch_q_idx.detach().cpu()].to(device, non_blocking=True)
         else:
             eQ = q_emb[batch_q_idx]
 
-        # role embeddings
         role_idx = batch_role_idx
         if role_emb.device.type != "cpu" and role_idx.device.type == "cpu":
             role_idx = role_idx.to(device)
@@ -933,16 +828,12 @@ def main():
 
         return eQ, eR
 
-    # -------------------------
-    # Stage 1: intrinsic only
-    # -------------------------
     stage1_best_path = os.path.join(args.out_dir, "stage1_best_intrinsic.pt")
     if args.run_stage1:
         print("\n" + "=" * 80)
         print("[Stage1] Train intrinsic pi using y_solo")
         print("=" * 80)
 
-        # freeze all then unfreeze intrinsic
         for p in model.parameters():
             p.requires_grad = False
         for p in model.intrinsic.parameters():
@@ -968,7 +859,7 @@ def main():
 
             for step, batch in enumerate(pbar, start=1):
                 q_idx = batch["q_idx"].to(device)
-                role_idx = batch["role_idx"]  # keep on cpu unless emb_on_gpu
+                role_idx = batch["role_idx"]
                 y_solo = batch["y_solo"].to(device)
                 node_mask = batch["node_mask"].to(device)
 
@@ -1017,7 +908,7 @@ def main():
                 best_val = cur
                 save_ckpt(stage1_best_path, {
                     "epoch": epoch,
-                    "model_state": model.intrinsic.state_dict(),  # intrinsic only
+                    "model_state": model.intrinsic.state_dict(),
                     "args": vars(args),
                     "encoder_metadata": encoding_metadata,
                     "dim": d,
@@ -1025,14 +916,10 @@ def main():
                 })
                 print(f"[S1] new best intrinsic -> {stage1_best_path} (loss={val_m['loss']:.6f})")
 
-        # load best intrinsic for stage2
         if os.path.exists(stage1_best_path):
             load_intrinsic_init(model, stage1_best_path)
             print("[S1] loaded best intrinsic into model for Stage2.")
 
-    # -------------------------
-    # Stage 2: full training with anchor
-    # -------------------------
     if args.run_stage2:
         print("\n" + "=" * 80)
         print("[Stage2] Train full model using y_graph + anchor(pi,y_solo)")
@@ -1063,7 +950,6 @@ def main():
         best_metric = None
 
         def metric_value(m: Dict[str, float]) -> float:
-            # minimize
             if args.save_best_metric == "loss":
                 return float(m["loss"])
             if args.save_best_metric == "graph_bce":
@@ -1084,7 +970,7 @@ def main():
 
             for step, batch in enumerate(pbar, start=1):
                 q_idx = batch["q_idx"].to(device)
-                role_idx = batch["role_idx"]  # keep on cpu unless emb_on_gpu
+                role_idx = batch["role_idx"]
                 E = batch["E"].to(device)
                 y_graph = batch["y_graph"].to(device)
                 y_solo = batch["y_solo"].to(device)
@@ -1184,7 +1070,6 @@ def main():
                 })
                 print(f"[S2] new best -> {best_path} ({args.save_best_metric} updated)")
 
-        # also export intrinsic-only for reuse
         intrinsic_only_path = os.path.join(args.out_dir, "intrinsic_module_only.pt")
         save_ckpt(intrinsic_only_path, {"model_state": model.intrinsic.state_dict(), "dim": d,
                                       "args": vars(args), "encoder_metadata": encoding_metadata})

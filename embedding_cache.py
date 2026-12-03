@@ -1,4 +1,3 @@
-"""Text-indexed embedding caches shared by training and inference."""
 
 import hashlib
 import os
@@ -16,7 +15,6 @@ def encoder_metadata(encoder, max_length):
         config = getattr(getattr(encoder, "model", None), "config", None)
         revision = getattr(config, "_commit_hash", None)
         if local_path.is_dir():
-            # Content fingerprints remain valid when a local model is relocated.
             digest = hashlib.sha256()
             for path in sorted(local_path.iterdir()):
                 if path.is_file() and path.suffix in {".json", ".txt", ".bin", ".safetensors", ".model"}:
@@ -80,11 +78,6 @@ def _encode_missing(encoder, texts, bank, max_length, batch_size):
 def load_or_compute_embeddings(
     encoder, role_texts, question_texts, cache_path, max_length, batch_size, update_cache=True
 ):
-    """Return vectors aligned to the supplied text lists, rebuilding stale caches.
-
-    Old cache files remain readable. Their vectors are recomputed once because
-    they do not identify the encoder and tokenization settings that produced them.
-    """
     role_texts = list(role_texts)
     question_texts = list(question_texts)
     metadata = encoder_metadata(encoder, max_length)

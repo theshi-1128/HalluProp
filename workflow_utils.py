@@ -1,4 +1,3 @@
-"""Graph identities shared by prediction, intervention, and evaluation."""
 
 import hashlib
 import json
@@ -7,7 +6,6 @@ from collections import Counter
 
 
 def validate_node_labels(labels, n, name):
-    """Require one finite binary target per node, preventing tensor broadcast."""
     if not isinstance(labels, list) or len(labels) != n:
         raise ValueError(f"{name} must be a list of exactly {n} node labels")
     if any(not isinstance(value, (int, float)) or not math.isfinite(value) or value not in (0, 1)
@@ -24,7 +22,6 @@ def record_group_id(record, group_key="scenario_id"):
 
 
 def graph_adjacency(record):
-    """Return E[receiver][sender], validating every supplied representation."""
     nodes = record.get("nodes", record.get("role_ids"))
     if not isinstance(nodes, list) or not nodes:
         raise ValueError("A graph needs a nonempty nodes or role_ids list")
@@ -66,12 +63,6 @@ def graph_adjacency(record):
 
 
 def assign_graph_ids(rows):
-    """Assign IDs before filtering rows, and retain them after intervention.
-
-    Explicit graph_id values must be unique. Identical legacy records receive
-    occurrence suffixes in input order so repeated trials remain separate.
-    Labels and outputs never participate in the identity.
-    """
     ids = []
     seen = set()
     occurrences = Counter()

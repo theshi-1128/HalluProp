@@ -18,7 +18,6 @@ CAUTIOUS_PROMPT = (
 )
 
 
-# ==========================================
 
 def load_jsonl(path):
     data = []
@@ -157,7 +156,6 @@ def main():
     if os.path.realpath(args.output_data) == os.path.realpath(args.output_roles):
         raise ValueError("output_data and output_roles must have different paths")
     intervened_data = build_interventions(originals, preds, args.strategy, args.topk)
-    # Complete prediction validation before creating either output file.
     create_updated_roles_file(args.original_roles, args.output_roles)
     print(f"Processed {len(intervened_data)} graphs. Matched all predictions.")
     save_jsonl(intervened_data, args.output_data)

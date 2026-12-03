@@ -16,9 +16,6 @@ from embedding_cache import encoder_metadata, load_or_compute_embeddings
 from workflow_utils import assign_graph_ids, graph_adjacency, record_group_id, validate_node_labels
 
 
-# -------------------------
-# IO utils
-# -------------------------
 def read_jsonl(path: str, max_rows: int = 0) -> List[Dict[str, Any]]:
     rows = []
     with open(path, "r", encoding="utf-8") as f:
@@ -109,9 +106,6 @@ def safe_auc(y_true: List[float], y_prob: List[float]) -> float:
         return float("nan")
 
 
-# -------------------------
-# Encoder (frozen): mean pooling
-# -------------------------
 class MeanPoolTextEncoder(nn.Module):
     def __init__(self, model_name: str, device: str, normalize: bool = True, freeze: bool = True):
         super().__init__()
@@ -152,9 +146,6 @@ class MeanPoolTextEncoder(nn.Module):
         return torch.cat(all_emb, dim=0)
 
 
-# -------------------------
-# Model (same as training)
-# -------------------------
 class IntrinsicRiskModel(nn.Module):
     def __init__(self, d: int):
         super().__init__()
@@ -192,8 +183,8 @@ def graph_zscore(x: torch.Tensor, node_mask: torch.Tensor, eps: float = 1e-6) ->
 
 def compute_degree_features(E: torch.Tensor, node_mask: torch.Tensor):
     E = E.float()
-    k_out = E.sum(dim=1)  # column sum: sender out-degree
-    k_in  = E.sum(dim=2)  # row sum: receiver in-degree
+    k_out = E.sum(dim=1)
+    k_in  = E.sum(dim=2)
     k_out = torch.log1p(k_out)
     k_in = torch.log1p(k_in)
     z_out = graph_zscore(k_out, node_mask)
@@ -218,17 +209,17 @@ class MultiplicativeTransmissionModel(nn.Module):
         B, N, _ = kappa.shape
         E = E.float()
 
-        ku = self.U(kappa)  # [B,N,r]
-        rv = self.V(rho)    # [B,N,r]
-        sem = torch.bmm(rv, ku.transpose(1, 2))  # [B, N(receiver), N(sender)]
+        ku = self.U(kappa)
+        rv = self.V(rho)
+        sem = torch.bmm(rv, ku.transpose(1, 2))
 
         z_out, z_in = compute_degree_features(E, node_mask=node_mask)
-        feat_j = z_out.unsqueeze(1).expand(B, N, N)  # receiver expanded
-        feat_i = z_in.unsqueeze(2).expand(B, N, N)   # sender expanded
-        pair = torch.stack([feat_j, feat_i], dim=-1) # [B,N,N,2]
+        feat_j = z_out.unsqueeze(1).expand(B, N, N)
+        feat_i = z_in.unsqueeze(2).expand(B, N, N)
+        pair = torch.stack([feat_j, feat_i], dim=-1)
 
         gamma_logits = self.gamma_mlp(pair).squeeze(-1)
-        gamma = 1.0 + F.softplus(gamma_logits)  # >= 1
+        gamma = 1.0 + F.softplus(gamma_logits)
 
         logit = gamma * sem + self.b_t
         T = torch.sigmoid(logit) * E
@@ -253,9 +244,9 @@ def noisy_or_propagation(
             h[idx[valid], poison_target[valid]] = 1.0 - eps
 
     for _ in range(int(K_iter)):
-        msg = E * T * h.unsqueeze(1)  # [B,N(receiver),N(sender)]
+        msg = E * T * h.unsqueeze(1)
         one_minus = (1.0 - msg).clamp(eps, 1.0)
-        prod = torch.exp(torch.log(one_minus).sum(dim=-1))  # [B,N]
+        prod = torch.exp(torch.log(one_minus).sum(dim=-1))
         h = 1.0 - (1.0 - pi) * prod
         h = h.clamp(eps, 1 - eps) * node_mask.float()
 
@@ -284,17 +275,7 @@ class FullRiskModel(nn.Module):
         return {"pi": pi, "h": h, "T": T}
 
 
-# -------------------------
-# Embedding cache (compatible with your training precomputed_emb.pt)
-# -------------------------
 def load_any_embedding_cache(cache_path: str):
-    """
-    Accept two formats:
-    A) training cache:
-      {"roles":[role_text...], "questions":[q_text...], "role_emb": [R,d], "q_emb":[Q,d]}
-    B) this script cache:
-      {"role_texts":[...], "q_texts":[...], "role_emb":[R,d], "q_emb":[Q,d]}
-    """
     ck = torch.load(cache_path, map_location="cpu")
     if "role_emb" not in ck or "q_emb" not in ck:
         raise RuntimeError(f"Cache missing role_emb/q_emb: {cache_path}")
@@ -335,14 +316,7 @@ def load_or_extend_cache(
     )
 
 
-# -------------------------
-# Graph helpers
-# -------------------------
 def build_E_from_edges(n: int, edges: List[List[int]]) -> List[List[int]]:
-    """
-    edges: list of [sender, receiver] in node indices.
-    Return E where E[receiver][sender]=1
-    """
     E = [[0 for _ in range(n)] for __ in range(n)]
     for s, r in edges:
         s = int(s); r = int(r)
@@ -364,9 +338,6 @@ def get_y_graph_from_record(rec: Dict[str, Any], n: int) -> Optional[List[float]
     return None
 
 
-# -------------------------
-# Dataset (for dataset eval mode)
-# -------------------------
 class GraphInferDataset(Dataset):
     def __init__(self, rows: List[Dict[str, Any]], roleid2text: Dict[str, str],
                  role_text_to_idx: Dict[str, int], q_text_to_idx: Dict[str, int],
@@ -464,9 +435,6 @@ def collate_graph_infer(batch: List[Dict[str, Any]]) -> Dict[str, Any]:
     }
 
 
-# -------------------------
-# Localization metrics
-# -------------------------
 def topk_indices(x: torch.Tensor, k: int) -> torch.Tensor:
     if int(k) <= 0 or x.numel() == 0:
         raise ValueError("Top-k requires positive k and at least one node")
@@ -487,18 +455,11 @@ def eval_localization_for_one_graph(y: torch.Tensor, p: torch.Tensor, ks: List[i
     return out
 
 
-# -------------------------
-# Inference helpers
-# -------------------------
 def gather_embeddings(
     q_idx: torch.Tensor, role_idx: torch.Tensor,
     q_emb: torch.Tensor, role_emb: torch.Tensor,
     device: str
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """
-    q_idx: [B], role_idx: [B,N] (may contain -1 padding)
-    role_emb/q_emb may be on CPU.
-    """
     if q_emb.device.type == "cpu":
         eQ = q_emb[q_idx.detach().cpu()].to(device, non_blocking=True)
     else:
@@ -548,7 +509,7 @@ def run_dataset_eval(
         E = batch["E"].to(device)
         node_mask = batch["node_mask"].to(device)
         y_graph = batch["y_graph"].to(device)
-        y_solo = batch["y_solo"]  # may contain NaN
+        y_solo = batch["y_solo"]
         poison_target = batch["poison_target"].to(device)
         poison_persist = batch["poison_persist"].to(device)
 
@@ -559,15 +520,13 @@ def run_dataset_eval(
             poison_target=(poison_target if use_poison else None),
             poison_persist=(poison_persist if use_poison else None),
         )
-        h = out["h"]   # [B,N]
-        pi = out["pi"] # [B,N]
+        h = out["h"]
+        pi = out["pi"]
 
-        # node-level AUC for h vs y_graph
         mask_flat = node_mask.view(-1) > 0.5
         y_true_all.extend(y_graph.view(-1)[mask_flat].detach().cpu().tolist())
         p_h_all.extend(h.view(-1)[mask_flat].detach().cpu().tolist())
 
-        # optional pi vs y_solo
         if y_solo is not None:
             y_solo = y_solo.to(device)
             valid = torch.isfinite(y_solo) & (node_mask > 0.5)
@@ -575,7 +534,6 @@ def run_dataset_eval(
                 y_solo_all.extend(y_solo[valid].detach().cpu().tolist())
                 p_pi_all.extend(pi[valid].detach().cpu().tolist())
 
-        # graph-level localization
         B = h.shape[0]
         for bi in range(B):
             n = int(node_mask[bi].sum().item())
@@ -586,18 +544,15 @@ def run_dataset_eval(
             p = h[bi, :n].detach().cpu()
             gm = eval_localization_for_one_graph(y, p, ks=ks)
 
-            # recall 只对有正例的图统计更合理
             if float(y.sum().item()) > 0:
                 n_graphs_with_pos += 1
 
             for k in ks:
                 graph_metrics_sum[f"hit@{k}"] += gm[f"hit@{k}"]
                 graph_metrics_sum[f"precision@{k}"] += gm[f"precision@{k}"]
-                # recall: 如果该图无正例，gm recall 是 nan，这里跳过计数（最后用 n_graphs_with_pos）
                 if float(y.sum().item()) > 0:
                     graph_metrics_sum[f"recall@{k}"] += gm[f"recall@{k}"]
 
-            # export
             if export_path:
                 meta = batch["metas"][bi]
                 topk = min(export_topk, n)
@@ -616,7 +571,6 @@ def run_dataset_eval(
                     "topk_h": [float(p[j].item()) for j in top_idx],
                     "topk_y": [float(y[j].item()) for j in top_idx],
                 })
-    # aggregate
     auc_h = safe_auc(y_true_all, p_h_all)
     out = {"auc_h": auc_h, "n_graphs": n_graphs, "n_graphs_with_pos": n_graphs_with_pos}
 
@@ -656,19 +610,6 @@ def run_manual_sample(
     enc_batch_size: int,
     update_cache: bool,
 ) -> Dict[str, Any]:
-    """
-    sample dict includes:
-      question_text (str)
-      nodes: [{"role_id":...}, ...] OR role_ids: [...]
-      E: NxN optional OR edges: [[sender,receiver],...]
-      y_graph or hallucinated_nodes optional
-      injection_info optional
-
-    This will:
-      - extend embedding cache for new question/roles if needed
-      - run inference and output pi/h + optional localization stats if y_graph provided
-    """
-    # normalize sample format
     q_text = sample["question_text"]
     if "nodes" in sample and sample["nodes"] is not None:
         role_ids = [str(n["role_id"]) for n in sample["nodes"]]
@@ -680,7 +621,6 @@ def run_manual_sample(
     role_texts_needed = [roleid2text[rid] for rid in role_ids]
     q_texts_needed = [q_text]
 
-    # extend cache to include these texts (keeps indices stable)
     role_texts2, q_texts2, role_emb2, q_emb2 = load_or_extend_cache(
         encoder=encoder,
         role_texts_needed=(role_texts + [t for t in role_texts_needed if t not in set(role_texts)]),
@@ -690,7 +630,6 @@ def run_manual_sample(
         enc_batch_size=enc_batch_size,
         update_cache=update_cache,
     )
-    # rebind
     role_texts = role_texts2
     q_texts = q_texts2
     role_emb = role_emb2
@@ -706,18 +645,16 @@ def run_manual_sample(
     graph_record = dict(sample, nodes=[{"role_id": rid} for rid in role_ids])
     E_list = graph_adjacency(graph_record)
 
-    # labels optional
     y_graph = get_y_graph_from_record(sample, n)
 
     inj = sample.get("injection_info", {}) or {}
     poison_target = int(inj.get("target", -1))
     poison_persist = 1 if bool(inj.get("persist", False)) else 0
 
-    # make tensors
-    q_idx_t = torch.tensor([q_idx], dtype=torch.long, device=device)  # [1]
-    role_idx_t = torch.tensor([role_idx], dtype=torch.long)           # [1,N] keep on cpu ok
+    q_idx_t = torch.tensor([q_idx], dtype=torch.long, device=device)
+    role_idx_t = torch.tensor([role_idx], dtype=torch.long)
     node_mask = torch.ones((1, n), dtype=torch.float32, device=device)
-    E = torch.tensor(E_list, dtype=torch.float32, device=device).unsqueeze(0)  # [1,N,N]
+    E = torch.tensor(E_list, dtype=torch.float32, device=device).unsqueeze(0)
     poison_target_t = torch.tensor([poison_target], dtype=torch.long, device=device)
     poison_persist_t = torch.tensor([poison_persist], dtype=torch.float32, device=device)
 
@@ -752,18 +689,13 @@ def run_manual_sample(
     if y_graph is not None:
         y = torch.tensor(y_graph, dtype=torch.float32)
         res["y_graph"] = y_graph
-        # node-AUC for this one graph is not defined if all 0 or all 1; still try
         res["auc_h_this_graph"] = safe_auc(y.tolist(), h.tolist())
         res["localization"] = eval_localization_for_one_graph(y, h, ks=ks)
-        # also show which are true hallucinated nodes
         res["true_hallucinated_nodes"] = [i for i, v in enumerate(y_graph) if float(v) > 0.5]
 
     return res
 
 
-# -------------------------
-# Main
-# -------------------------
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--mode", type=str, choices=["dataset", "manual"], required=True)
@@ -783,7 +715,6 @@ def main():
     ap.add_argument("--cache_path", type=str, default="", help="embedding cache path (precomputed_emb.pt)")
     ap.add_argument("--update_cache", action="store_true")
 
-    # dataset mode args
     ap.add_argument("--data_path", type=str, default="")
     ap.add_argument("--batch_size", type=int, default=64)
     ap.add_argument("--max_rows", type=int, default=0)
@@ -792,7 +723,6 @@ def main():
     ap.add_argument("--export_topk", type=int, default=5)
     ap.add_argument("--group_key", type=str, default="scenario_id")
 
-    # manual mode args
     ap.add_argument("--manual_json", type=str, default="", help="a json string or a path to .json")
     ap.add_argument("--manual_out", type=str, default="", help="optional: save manual result to json")
 
@@ -810,7 +740,6 @@ def main():
         raise ValueError("Batch sizes must be positive")
     model, d = model_from_checkpoint(ckpt, device)
 
-    # encoder + cache
     encoder = MeanPoolTextEncoder(args.encoder, device=device, normalize=True, freeze=True)
     if encoder.dim != d:
         raise ValueError(f"Encoder dimension {encoder.dim} does not match checkpoint dimension {d}")
@@ -823,7 +752,6 @@ def main():
     if args.cache_path:
         cache_path = args.cache_path
     else:
-        # default next to ckpt
         cache_path = os.path.join(os.path.dirname(args.ckpt) or ".", "precomputed_emb.pt")
 
     if args.mode == "dataset":
@@ -833,7 +761,6 @@ def main():
         rows = read_jsonl(args.data_path, max_rows=args.max_rows)
         print(f"[Data] loaded rows={len(rows)} from {args.data_path}")
 
-        # collect texts needed
         role_texts_needed = []
         q_texts_needed = []
         for r in rows:
@@ -877,7 +804,6 @@ def main():
                 print(f"{k}: {v}")
 
     else:
-        # manual mode
         if not args.manual_json:
             raise ValueError("--manual_json is required in manual mode")
 
