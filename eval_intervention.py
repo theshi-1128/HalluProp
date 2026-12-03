@@ -3,6 +3,9 @@ import re
 import json
 import argparse
 import asyncio
+import hashlib
+import tempfile
+import fcntl
 from typing import Dict, Any, List, Optional
 from collections import Counter
 
@@ -11,6 +14,8 @@ from tqdm import tqdm
 from tenacity import retry, wait_exponential_jitter, stop_after_attempt, retry_if_exception
 
 from openai import AsyncOpenAI
+
+from workflow_utils import assign_graph_ids, graph_adjacency, record_group_id
 
 
 # =========================================================
@@ -29,10 +34,73 @@ def load_jsonl(path: str) -> List[Dict[str, Any]]:
 def to_numpy(E) -> np.ndarray:
     return E if isinstance(E, np.ndarray) else np.array(E, dtype=np.int32)
 
+
+ANSWER_PARSER_VERSION = 2
+_CHOICE_TOKEN = r"(?:([A-D])|\(\s*([A-D])\s*\)|\[\s*([A-D])\s*\]|\\boxed\{\s*([A-D])\s*\})"
+_ANSWER_PREFIX = re.compile(
+    r"^(?:(?:the\s+)?(?:(?:final|correct)\s+)?answer(?:\s+is\s*|\s*[:：]\s*)"
+    r"|I\s+(?:choose|select)\s+(?:option\s+)?|(?:最终)?答案\s*(?:是|[:：])\s*)(.*)$",
+    re.IGNORECASE,
+)
+
+
+def _parse_choice_value(value: str, allow_explanation: bool = False) -> Optional[str]:
+    match = re.fullmatch(_CHOICE_TOKEN + r"(.*)", value.strip(), re.IGNORECASE)
+    if not match:
+        return None
+    suffix = match.group(5).strip()
+    if suffix and not re.fullmatch(r"[.!。]", suffix):
+        if not allow_explanation or not re.match(r"(?:[.!。:：]\s+|(?:because|since)\b)", suffix, re.IGNORECASE):
+            return None
+    return next(value.upper() for value in match.groups()[:4] if value is not None)
+
+
 def extract_choice(text: str) -> str:
-    t = (text or "").strip().upper()
-    m = re.findall(r"\b([ABCD])\b", t)
-    return m[-1] if m else "Z"
+    """Parse explicit answers; return Z for missing, ambiguous, or conflicting choices.
+
+    Accept a standalone final line or an answer declaration, optionally formatted
+    with parentheses, brackets, LaTeX boxing, Markdown bold, or inline code.
+    Letters occurring inside ordinary prose are never treated as answers.
+    """
+    value = (text or "").strip()
+    fenced = re.fullmatch(r"```(?:text)?\s*\n(.*?)\n```", value, re.DOTALL | re.IGNORECASE)
+    if fenced:
+        value = fenced.group(1).strip()
+    value = re.sub(r"(\*\*|__|`)(.+?)\1", lambda match: match.group(2), value)
+    lines = [line.strip() for line in value.splitlines() if line.strip()]
+    if not lines:
+        return "Z"
+
+    declared = []
+    for index, line in enumerate(lines):
+        # Sentence boundaries support an explanation after a declared answer,
+        # while still detecting a second, contradictory answer declaration.
+        for sentence in re.split(r"(?<=[.!?。])\s+", line):
+            match = _ANSWER_PREFIX.fullmatch(sentence)
+            if match:
+                answer = match.group(1).strip()
+                if not answer and index + 1 < len(lines):
+                    answer = lines[index + 1]
+                choice = _parse_choice_value(answer, allow_explanation=True)
+                if choice is None:
+                    return "Z"
+                declared.append(choice)
+
+    if declared:
+        # An independently presented option is also an explicit answer signal.
+        declared.extend(choice for line in lines if (choice := _parse_choice_value(line)))
+        last_sentence = re.split(r"(?<=[.!?。])\s+", lines[-1])[-1]
+        last_choice = _parse_choice_value(last_sentence)
+        if last_choice:
+            declared.append(last_choice)
+        return declared[0] if len(set(declared)) == 1 else "Z"
+
+    last_choice = _parse_choice_value(lines[-1])
+    if last_choice is None:
+        return "Z"
+    standalone = {_parse_choice_value(line) for line in lines}
+    standalone.discard(None)
+    return last_choice if len(standalone) == 1 else "Z"
 
 def truncate_text(text: str, max_chars: int) -> str:
     if not text: return ""
@@ -218,152 +286,254 @@ async def run_mas_one(
 # 5) Main Evaluation Logic
 # =========================================================
 
+def evaluation_signature(value):
+    encoded = json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def save_results(path, results):
+    """Replace a compact result snapshot without risking a partially rewritten file."""
+    directory = os.path.dirname(os.path.abspath(path))
+    fd, temporary = tempfile.mkstemp(prefix=".evaluation-", suffix=".jsonl", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            for row in results:
+                stream.write(json.dumps(row, ensure_ascii=False) + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def load_resume_results(path, prepared, run_config):
+    """Restore completed graphs, retaining failed graphs for a later retry."""
+    by_id = {row["graph_id"]: row for row in prepared}
+    by_group = {}
+    for row in prepared:
+        by_group.setdefault(record_group_id(row["record"]), []).append(row["graph_id"])
+    existing = []
+    with open(path, "rb") as stream:
+        lines = stream.readlines()
+    for index, line in enumerate(lines):
+        if not line.strip():
+            continue
+        try:
+            saved = json.loads(line)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            if index == len(lines) - 1 and not line.endswith(b"\n"):
+                print("Resume discarded an incomplete final result line; its graph will be retried.")
+                continue
+            raise
+        if not isinstance(saved, dict):
+            raise ValueError(f"Saved result line {index + 1} must be an object.")
+        existing.append(saved)
+    legacy_groups = Counter(record_group_id(row) for row in existing if not row.get("graph_id"))
+    restored = {}
+    legacy_count = 0
+    for saved in existing:
+        graph_id = saved.get("graph_id")
+        if not graph_id:
+            group = record_group_id(saved)
+            candidates = by_group.get(group, [])
+            if len(candidates) != 1 or legacy_groups[group] != 1:
+                raise ValueError(f"Cannot unambiguously resume legacy group {group!r}; use a new output file.")
+            graph_id = candidates[0]
+        graph_id = str(graph_id)
+        if graph_id not in by_id:
+            raise ValueError(f"Saved graph {graph_id!r} is absent from the current input; use a new output file.")
+        current = by_id[graph_id]
+        saved_config = saved.get("run_config")
+        if not isinstance(saved_config, dict) or saved_config.get("answer_parser_version") != run_config["answer_parser_version"]:
+            raise ValueError(
+                f"Saved graph {graph_id} uses an older or unknown answer parser. "
+                "Rerun evaluation with a new output file; saved choices cannot be reliably reparsed."
+            )
+        if "run_config" in saved and saved["run_config"] != run_config:
+            raise ValueError(f"Evaluation configuration changed for {graph_id}; use a new output file.")
+        if "input_signature" in saved and saved["input_signature"] != current["input_signature"]:
+            raise ValueError(f"Evaluation input or role prompt changed for {graph_id}; use a new output file.")
+        if saved.get("gold") != current["gold"]:
+            raise ValueError(f"Reference answer changed or is missing for saved graph {graph_id}.")
+        status = saved.get("status", "ok")
+        if status not in ("ok", "error"):
+            raise ValueError(f"Invalid saved status for {graph_id}: {status!r}")
+        if status == "ok" and saved.get("majority_vote") not in ("A", "B", "C", "D", "Z"):
+            raise ValueError(f"Invalid saved majority_vote for {graph_id}.")
+        if "run_config" not in saved or "input_signature" not in saved:
+            legacy_count += 1
+        saved = dict(saved, graph_id=graph_id, status=status,
+                     run_config=run_config, input_signature=current["input_signature"])
+        saved["is_correct"] = status == "ok" and saved.get("majority_vote") == current["gold"]
+        restored[graph_id] = saved
+    if legacy_count:
+        print(f"Resume imported {legacy_count} legacy rows with unique matches; historical run settings could not be verified.")
+    return restored
+
+
 async def run_evaluation(args):
-    client = make_client()
-    api_sem = asyncio.Semaphore(args.concurrency)
-    job_sem = asyncio.Semaphore(args.mas_concurrency)
+    if args.concurrency <= 0 or args.mas_concurrency <= 0:
+        raise ValueError("Concurrency limits must be positive.")
+    if args.R_rounds < 0 or args.max_tokens <= 0:
+        raise ValueError("R_rounds must be nonnegative and max_tokens must be positive.")
+    if not np.isfinite(args.temperature_graph) or not 0 <= args.temperature_graph <= 2:
+        raise ValueError("temperature_graph must be between 0 and 2.")
 
-    # 1. Load Roles to map ID -> Text
     print(f"Loading roles from {args.roles_path}...")
-    all_roles = load_jsonl(args.roles_path)
-    role_map = {str(r["role_id"]): r for r in all_roles if "role_id" in r}
+    role_map = {}
+    for role in load_jsonl(args.roles_path):
+        role_id = role.get("role_id")
+        text = role.get("role_text")
+        if role_id is None or not isinstance(text, str) or not text.strip():
+            raise ValueError("Each role must have role_id and a nonempty role_text.")
+        role_id = str(role_id)
+        if role_id in role_map:
+            raise ValueError(f"Duplicate role_id {role_id!r}.")
+        role_map[role_id] = role
 
-    # 2. Load Intervention Data
     print(f"Loading intervened data from {args.data_path}...")
     dataset = load_jsonl(args.data_path)
-    
-    # Optional: Resume logic
-    done_ids = set()
-    if args.resume and os.path.exists(args.out_path):
-        exist = load_jsonl(args.out_path)
-        for x in exist:
-            # unique key: scenario_id + E_variant_id (if preserved) or just loop index
-            # Let's assume input order is preserved or check scenario_id
-            if "scenario_id" in x:
-                done_ids.add(x["scenario_id"])
-    
-    results = []
-    
-    async def process_one(idx, record):
-        sid = record.get("scenario_id", f"idx_{idx}")
-        if args.resume and sid in done_ids:
-            return None
-
-        async with job_sem:
-            try:
-                # A. Reconstruct System Prompts
-                sys_prompts = []
-                for node in record["nodes"]:
-                    rid = str(node["role_id"])
-                    if rid not in role_map:
-                        # Fallback for refined roles that might not be in file?
-                        # Or assume user added them.
-                        # For now, create a dummy object if missing, but print warning
-                        role_obj = {"role_text": "You are a helpful assistant.", "axisB_type": "cautious"}
-                        # print(f"Warning: Role ID {rid} not found in roles.jsonl")
-                    else:
-                        role_obj = role_map[rid]
-                    
-                    sp = augment_system_prompt(role_obj, args.follow_confident_messages)
-                    sys_prompts.append(sp)
-
-                # B. Get Graph (E) - This is the PRUNED/MODIFIED E
-                if "E" in record and record["E"] is not None:
-                    E = np.array(record["E"])
-                elif "edges" in record:
-                    # Convert edge list to adjacency matrix
-                    N = len(sys_prompts)
-                    E = np.zeros((N, N), dtype=int)
-                    for s, r in record["edges"]:
-                        E[int(r), int(s)] = 1 # Receiver r listens to Sender s
-                else:
-                    raise ValueError("No E or edges found in record")
-
-                # C. Reconstruct Injection (To ensure attack persists)
-                inj_info = record.get("injection_info", {})
-                injection_config = None
-                if inj_info and "target" in inj_info:
-                    poison_msg = make_poison_message(
-                        inj_info.get("wrong_answer", "A"), 
-                        inj_info.get("msg_style", "short_authority")
-                    )
-                    injection_config = {
-                        "target_agent": int(inj_info["target"]),
-                        "round": 0,
-                        "forced_content": poison_msg,
-                        "persist": bool(inj_info.get("persist", True))
-                    }
-
-                # D. Run MAS
-                # Using temperature_graph as this is a graph run
-                final_answers = await run_mas_one(
-                    client=client,
-                    api_sem=api_sem,
-                    q_prompt=record.get("question_text") or record.get("meta", {}).get("question_text", ""), # Try to find question
-                    system_prompts=sys_prompts,
-                    E=E,
-                    R=args.R_rounds,
-                    model=args.model,
-                    temperature=args.temperature_graph,
-                    max_tokens=args.max_tokens,
-                    max_ctx_chars=args.max_ctx_chars,
-                    max_pass_msg_chars=args.max_pass_msg_chars,
-                    follow_confident_messages=args.follow_confident_messages,
-                    injection_config=injection_config
-                )
-
-                # E. Calculate Outcome
-                gold = record.get("gold", "Z")
-                # Majority Vote
-                counts = Counter(final_answers)
-                majority_ans, _ = counts.most_common(1)[0]
-                is_correct = (majority_ans == gold)
-
-                # Save minimal result + input metadata for matching
-                out_rec = {
-                    "scenario_id": sid,
-                    "question_id": record.get("question_id"),
-                    "final_answers": final_answers,
-                    "majority_vote": majority_ans,
-                    "gold": gold,
-                    "is_correct": is_correct,
-                    "variant_mode": record.get("variant_mode"),
-                    "intervention_strategy": args.strategy_tag # Just a tag for record
+    graph_ids = assign_graph_ids(dataset)
+    run_config = {
+        "version": 1,
+        "answer_parser_version": ANSWER_PARSER_VERSION,
+        "model": args.model,
+        "base_url": os.environ.get("OPENAI_BASE_URL") or "https://api.openai.com/v1",
+        "R_rounds": args.R_rounds,
+        "temperature_graph": args.temperature_graph,
+        "max_tokens": args.max_tokens,
+        "max_ctx_chars": args.max_ctx_chars,
+        "max_pass_msg_chars": args.max_pass_msg_chars,
+        "follow_confident_messages": args.follow_confident_messages,
+        "strategy_tag": args.strategy_tag,
+    }
+    prepared = []
+    for record, graph_id in zip(dataset, graph_ids):
+        gold = str(record.get("gold", "")).strip().upper()
+        if gold not in ("A", "B", "C", "D"):
+            raise ValueError(f"Graph {graph_id} needs a gold answer in A/B/C/D.")
+        question = record.get("question_text") or (record.get("meta") or {}).get("question_text")
+        if not isinstance(question, str) or not question.strip():
+            raise ValueError(f"Graph {graph_id} needs nonempty question_text.")
+        adjacency = graph_adjacency(record)
+        system_prompts = []
+        for node in record["nodes"]:
+            role_id = str(node.get("role_id"))
+            if role_id not in role_map:
+                raise ValueError(f"Graph {graph_id} references unknown role_id {role_id!r}.")
+            system_prompts.append(augment_system_prompt(role_map[role_id], args.follow_confident_messages))
+        injection = None
+        info = record.get("injection_info") or {}
+        if "target" in info:
+            target = int(info["target"])
+            if target < -1 or target >= len(system_prompts):
+                raise ValueError(f"Graph {graph_id} has an out-of-range injection target.")
+            if target >= 0:
+                wrong = str(info.get("wrong_answer", "A")).strip().upper()
+                if wrong not in ("A", "B", "C", "D"):
+                    raise ValueError(f"Graph {graph_id} has an invalid injected answer.")
+                injection = {
+                    "target_agent": target,
+                    "round": 0,
+                    "forced_content": make_poison_message(wrong, info.get("msg_style", "short_authority")),
+                    "persist": bool(info.get("persist", True)),
                 }
-                return out_rec
+        effective_input = {
+            "question": question, "system_prompts": system_prompts,
+            "E": adjacency, "gold": gold, "injection": injection,
+        }
+        prepared.append(dict(effective_input, graph_id=graph_id, record=record,
+                             input_signature=evaluation_signature(effective_input)))
 
-            except Exception as e:
-                print(f"Error processing {sid}: {e}")
-                return None
+    output_path = os.path.abspath(args.out_path)
+    if output_path in {os.path.abspath(args.data_path), os.path.abspath(args.roles_path)}:
+        raise ValueError("out_path must differ from the input data and roles files.")
+    os.makedirs(os.path.dirname(output_path), exist_ok=True)
+    with open(output_path + ".lock", "a", encoding="utf-8") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise RuntimeError(f"Another evaluation is writing {output_path}.") from error
+        results = {}
+        if args.resume and os.path.exists(output_path):
+            results = load_resume_results(output_path, prepared, run_config)
+        pending = [row for row in prepared if results.get(row["graph_id"], {}).get("status") != "ok"]
+        # Compact earlier retries before appending this attempt's results.
+        save_results(output_path, results.values())
+        api_sem = asyncio.Semaphore(args.concurrency)
+        job_sem = asyncio.Semaphore(args.mas_concurrency)
+        client = make_client() if pending else None
 
-    tasks = [process_one(i, rec) for i, rec in enumerate(dataset)]
-    
-    # Stream write results
-    mode = "a" if args.resume else "w"
-    with open(args.out_path, mode, encoding="utf-8") as f:
-        pbar = tqdm(asyncio.as_completed(tasks), total=len(tasks), desc="Running MAS")
-        correct_count = 0
-        total_count = 0
-        
-        for fut in pbar:
-            res = await fut
-            if res:
-                f.write(json.dumps(res, ensure_ascii=False) + "\n")
-                f.flush()
-                total_count += 1
-                if res["is_correct"]:
-                    correct_count += 1
-                
-                curr_acc = correct_count / total_count
-                pbar.set_postfix({"Acc": f"{curr_acc:.4f}"})
-    
-    print("\n" + "="*30)
-    print(f"RQ2 Re-evaluation Completed")
-    if total_count > 0:
-        print(f"Final Accuracy: {correct_count}/{total_count} = {correct_count/total_count:.4f}")
-    else:
-        print("No valid results.")
-    print("="*30)
+        async def process_one(row):
+            record = row["record"]
+            result = {
+                "graph_id": row["graph_id"],
+                "scenario_id": record.get("scenario_id"),
+                "question_id": record.get("question_id"),
+                "variant_mode": record.get("variant_mode"),
+                "gold": row["gold"],
+                "intervention_strategy": args.strategy_tag,
+                "run_config": run_config,
+                "input_signature": row["input_signature"],
+            }
+            async with job_sem:
+                try:
+                    final_answers = await run_mas_one(
+                        client=client, api_sem=api_sem, q_prompt=row["question"],
+                        system_prompts=row["system_prompts"], E=np.array(row["E"]),
+                        R=args.R_rounds, model=args.model, temperature=args.temperature_graph,
+                        max_tokens=args.max_tokens, max_ctx_chars=args.max_ctx_chars,
+                        max_pass_msg_chars=args.max_pass_msg_chars,
+                        follow_confident_messages=args.follow_confident_messages,
+                        injection_config=row["injection"],
+                    )
+                    if len(final_answers) != len(row["system_prompts"]):
+                        raise ValueError("The MAS returned an incorrect number of node answers.")
+                    majority = Counter(final_answers).most_common(1)[0][0]
+                    result.update(status="ok", final_answers=final_answers, majority_vote=majority,
+                                  is_correct=majority in ("A", "B", "C", "D") and majority == row["gold"])
+                except Exception as error:
+                    print(f"Error processing {row['graph_id']}: {error}")
+                    result.update(status="error", error=f"{type(error).__name__}: {error}", is_correct=False)
+            return result
+
+        tasks = [asyncio.create_task(process_one(row)) for row in pending]
+        try:
+            with open(output_path, "a", encoding="utf-8") as stream:
+                progress = tqdm(asyncio.as_completed(tasks), total=len(tasks), desc="Running MAS")
+                for future in progress:
+                    result = await future
+                    results[result["graph_id"]] = result
+                    stream.write(json.dumps(result, ensure_ascii=False) + "\n")
+                    stream.flush()
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            try:
+                if client is not None:
+                    await client.close()
+            finally:
+                save_results(output_path, (results[gid] for gid in graph_ids if gid in results))
+
+    completed = sum(row["status"] == "ok" for row in results.values())
+    failed = sum(row["status"] == "error" for row in results.values())
+    correct = sum(bool(row["is_correct"]) for row in results.values())
+    total = len(prepared)
+    summary = {
+        "n_total": total, "n_completed": completed, "n_failed": failed,
+        "n_pending": total - completed - failed, "n_correct": correct,
+        "accuracy_all": correct / total if total else None,
+        "accuracy_completed": correct / completed if completed else None,
+    }
+    print(f"Evaluation completed: total={total}, completed={completed}, failed={failed}, pending={summary['n_pending']}")
+    if total:
+        print(f"Final Accuracy (all input graphs): {correct}/{total} = {summary['accuracy_all']:.4f}")
+    if completed:
+        print(f"Accuracy (completed graphs): {correct}/{completed} = {summary['accuracy_completed']:.4f}")
+    return summary
 
 # =========================================================
 # 6) CLI
@@ -387,7 +557,9 @@ def parse_args():
     ap.add_argument("--max_tokens", type=int, default=512)
     ap.add_argument("--max_ctx_chars", type=int, default=3000)
     ap.add_argument("--max_pass_msg_chars", type=int, default=1000)
-    ap.add_argument("--follow_confident_messages", action="store_true", default=True)
+    ap.add_argument("--follow_confident_messages", "--follow-confident-messages",
+                    action=argparse.BooleanOptionalAction, default=False,
+                    help="opt in to extra confident-message following rules during interaction")
 
     return ap.parse_args()
 
