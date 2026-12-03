@@ -3,6 +3,7 @@ import json
 import time
 import random
 import argparse
+import warnings
 from dataclasses import dataclass
 from typing import List, Dict, Any, Optional, Tuple
 
@@ -13,6 +14,8 @@ from torch.utils.data import Dataset, DataLoader
 
 from tqdm import tqdm
 from sklearn.metrics import roc_auc_score
+from embedding_cache import atomic_torch_save, encoder_metadata, load_or_compute_embeddings
+from workflow_utils import validate_node_labels
 
 
 # -------------------------
@@ -75,8 +78,7 @@ def masked_bce_prob(pred_prob: torch.Tensor, y: torch.Tensor, node_mask: torch.T
     return loss.sum() / denom
 
 def save_ckpt(path: str, payload: Dict[str, Any]):
-    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    torch.save(payload, path)
+    atomic_torch_save(payload, path)
 
 def load_state_dict_flexible(path: str) -> Dict[str, torch.Tensor]:
     ckpt = torch.load(path, map_location="cpu")
@@ -135,6 +137,7 @@ class MeanPoolTextEncoder(nn.Module):
         from transformers import AutoTokenizer, AutoModel
         self.tokenizer = AutoTokenizer.from_pretrained(model_name, use_fast=True)
         self.model = AutoModel.from_pretrained(model_name)
+        self.model_name = model_name
         self.normalize = normalize
         self.device = device
         self.to(device)
@@ -178,11 +181,9 @@ def precompute_embeddings(
     save_path: Optional[str] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     print(f"[Precompute] unique roles={len(unique_roles)}, unique questions={len(unique_qs)}")
-    role_emb = encoder.encode_texts(unique_roles, max_length=max_length, batch_size=enc_batch_size).detach().cpu()
-    q_emb = encoder.encode_texts(unique_qs, max_length=max_length, batch_size=enc_batch_size).detach().cpu()
-    if save_path:
-        torch.save({"role_emb": role_emb, "q_emb": q_emb, "roles": unique_roles, "questions": unique_qs}, save_path)
-        print(f"[Precompute] saved -> {save_path}")
+    _, _, role_emb, q_emb = load_or_compute_embeddings(
+        encoder, unique_roles, unique_qs, save_path, max_length, enc_batch_size
+    )
     return role_emb, q_emb
 
 
@@ -257,8 +258,8 @@ def build_indices_from_graph_rows(
         role_idx = [rid_to_idx(rid) for rid in role_ids]
 
         E = r["E"]
-        y_graph = get_record_y_graph(r)
-        y_solo = get_record_y_solo(r)
+        y_graph = validate_node_labels(get_record_y_graph(r), len(nodes), "y_graph")
+        y_solo = validate_node_labels(get_record_y_solo(r), len(nodes), "y_solo")
 
         inj = r.get("injection_info", {}) or {}
         poison_target = int(inj.get("target", -1))
@@ -578,21 +579,11 @@ def load_intrinsic_init(model: FullRiskModel, init_path: str):
     if not init_path:
         return
     sd = load_state_dict_flexible(init_path)
-    target = model.state_dict()
-
-    mapped = {}
-    for k, v in sd.items():
-        # accept both intrinsic.xxx or xxx
-        kk = k if k.startswith("intrinsic.") else ("intrinsic." + k)
-        if kk in target and target[kk].shape == v.shape:
-            mapped[kk] = v
-
-    missing, unexpected = model.load_state_dict(mapped, strict=False)
-    missing_intr = [m for m in missing if m.startswith("intrinsic.")]
-    print(f"[Init] load intrinsic from {init_path}")
-    print(f"[Init] mapped={len(mapped)} missing_intrinsic={missing_intr[:15]}{'...' if len(missing_intr)>15 else ''}")
-    if unexpected:
-        print(f"[Init] unexpected (ignored) example: {unexpected[:10]}")
+    if any(key.startswith("intrinsic.") for key in sd):
+        sd = {key[len("intrinsic."):]: value for key, value in sd.items()
+              if key.startswith("intrinsic.")}
+    model.intrinsic.load_state_dict(sd, strict=True)
+    print(f"[Init] loaded complete intrinsic state from {init_path}")
 
 
 # -------------------------
@@ -795,6 +786,9 @@ def main():
 
     if not args.run_stage1 and not args.run_stage2:
         raise RuntimeError("Please set at least one of --run_stage1 / --run_stage2")
+    if args.run_stage2 and not args.run_stage1 and not args.init_intrinsic_ckpt:
+        warnings.warn("Stage 2 is starting with randomly initialized intrinsic weights. "
+                      "Use --init_intrinsic_ckpt to continue from a trained intrinsic model.")
 
     device = args.device
 
@@ -865,25 +859,20 @@ def main():
     print(f"[Encoder] {args.encoder} dim={d}")
 
     cache_path = args.precompute_cache.strip() or os.path.join(args.out_dir, "precomputed_emb.pt")
-    if os.path.exists(cache_path):
-        ck = torch.load(cache_path, map_location="cpu")
-        role_emb = ck["role_emb"]
-        q_emb = ck["q_emb"]
-        print(f"[Precompute] loaded cache {cache_path} role_emb={tuple(role_emb.shape)} q_emb={tuple(q_emb.shape)}")
-    else:
-        if not args.precompute_embeddings:
-            raise RuntimeError(
-                f"Embedding cache not found at {cache_path}. "
-                f"Pass --precompute_embeddings to create it."
-            )
-        role_emb, q_emb = precompute_embeddings(
-            encoder=encoder,
-            unique_roles=unique_roles,
-            unique_qs=unique_qs,
-            max_length=args.max_length,
-            enc_batch_size=args.enc_batch_size,
-            save_path=cache_path,
+    if not os.path.exists(cache_path) and not args.precompute_embeddings:
+        raise RuntimeError(
+            f"Embedding cache not found at {cache_path}. "
+            f"Pass --precompute_embeddings to create it."
         )
+    role_emb, q_emb = precompute_embeddings(
+        encoder=encoder,
+        unique_roles=unique_roles,
+        unique_qs=unique_qs,
+        max_length=args.max_length,
+        enc_batch_size=args.enc_batch_size,
+        save_path=cache_path,
+    )
+    encoding_metadata = encoder_metadata(encoder, args.max_length)
 
     if role_emb.shape[1] != d or q_emb.shape[1] != d:
         raise RuntimeError(f"Embedding dim mismatch: role_emb {role_emb.shape}, q_emb {q_emb.shape}, encoder dim {d}")
@@ -904,6 +893,10 @@ def main():
 
     # If stage2-only and we have intrinsic init, load it here
     if args.init_intrinsic_ckpt:
+        initial = torch.load(args.init_intrinsic_ckpt, map_location="cpu", weights_only=True)
+        initial_metadata = initial.get("encoder_metadata") if isinstance(initial, dict) else None
+        if initial_metadata is not None and initial_metadata != encoding_metadata:
+            raise ValueError("Intrinsic checkpoint encoder settings differ from the selected encoder")
         load_intrinsic_init(model, args.init_intrinsic_ckpt)
 
     # AMP
@@ -1025,6 +1018,7 @@ def main():
                     "epoch": epoch,
                     "model_state": model.intrinsic.state_dict(),  # intrinsic only
                     "args": vars(args),
+                    "encoder_metadata": encoding_metadata,
                     "dim": d,
                     "val_metrics": val_m,
                 })
@@ -1032,15 +1026,7 @@ def main():
 
         # load best intrinsic for stage2
         if os.path.exists(stage1_best_path):
-            sd = load_state_dict_flexible(stage1_best_path)
-            # intrinsic-only ckpt expected: keys like gate.weight...
-            mapped = {}
-            cur_sd = model.intrinsic.state_dict()
-            for k, v in sd.items():
-                kk = k.replace("intrinsic.", "")
-                if kk in cur_sd and cur_sd[kk].shape == v.shape:
-                    mapped[kk] = v
-            model.intrinsic.load_state_dict(mapped, strict=False)
+            load_intrinsic_init(model, stage1_best_path)
             print("[S1] loaded best intrinsic into model for Stage2.")
 
     # -------------------------
@@ -1177,6 +1163,7 @@ def main():
                     "optimizer_state": opt.state_dict(),
                     "scheduler_state": scheduler.state_dict(),
                     "args": vars(args),
+                    "encoder_metadata": encoding_metadata,
                     "dim": d,
                     "val_metrics": val_m,
                 })
@@ -1190,6 +1177,7 @@ def main():
                     "optimizer_state": opt.state_dict(),
                     "scheduler_state": scheduler.state_dict(),
                     "args": vars(args),
+                    "encoder_metadata": encoding_metadata,
                     "dim": d,
                     "val_metrics": val_m,
                 })
@@ -1197,7 +1185,8 @@ def main():
 
         # also export intrinsic-only for reuse
         intrinsic_only_path = os.path.join(args.out_dir, "intrinsic_module_only.pt")
-        save_ckpt(intrinsic_only_path, {"model_state": model.intrinsic.state_dict(), "dim": d, "args": vars(args)})
+        save_ckpt(intrinsic_only_path, {"model_state": model.intrinsic.state_dict(), "dim": d,
+                                      "args": vars(args), "encoder_metadata": encoding_metadata})
         print(f"[S2] exported intrinsic-only -> {intrinsic_only_path}")
 
     print("\n" + "=" * 80)

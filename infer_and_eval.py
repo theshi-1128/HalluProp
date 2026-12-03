@@ -1,6 +1,7 @@
 import os
 import json
 import argparse
+import warnings
 from typing import List, Dict, Any, Tuple, Optional
 
 import torch
@@ -10,6 +11,9 @@ from torch.utils.data import Dataset, DataLoader
 from tqdm import tqdm
 
 from sklearn.metrics import roc_auc_score
+
+from embedding_cache import encoder_metadata, load_or_compute_embeddings
+from workflow_utils import assign_graph_ids, graph_adjacency, record_group_id, validate_node_labels
 
 
 # -------------------------
@@ -52,23 +56,44 @@ def load_ckpt(path: str) -> Dict[str, Any]:
         raise RuntimeError(f"Unexpected checkpoint format: {type(ckpt)}")
     return ckpt
 
-def load_state_dict_flexible(path: str) -> Dict[str, torch.Tensor]:
-    ckpt = torch.load(path, map_location="cpu")
-    if isinstance(ckpt, dict) and "model_state" in ckpt:
-        sd = ckpt["model_state"]
-    elif isinstance(ckpt, dict) and "state_dict" in ckpt:
-        sd = ckpt["state_dict"]
-    elif isinstance(ckpt, dict):
-        sd = ckpt
-    else:
-        raise RuntimeError(f"Unknown checkpoint format: {path}")
+def checkpoint_state(ckpt: Dict[str, Any]) -> Dict[str, torch.Tensor]:
+    sd = ckpt.get("model_state", ckpt.get("state_dict", ckpt))
+    if not isinstance(sd, dict) or not sd or not all(isinstance(v, torch.Tensor) for v in sd.values()):
+        raise ValueError("Checkpoint must contain a model state dictionary of tensors")
+    return {k.removeprefix("module."): v for k, v in sd.items()}
 
-    cleaned = {}
-    for k, v in sd.items():
-        if k.startswith("module."):
-            k = k[len("module."):]
-        cleaned[k] = v
-    return cleaned
+
+def load_state_dict_flexible(path: str) -> Dict[str, torch.Tensor]:
+    return checkpoint_state(load_ckpt(path))
+
+
+def model_from_checkpoint(ckpt: Dict[str, Any], device: str):
+    sd = checkpoint_state(ckpt)
+    required = ("intrinsic.gate.weight", "trans.U.weight", "trans.gamma_mlp.0.weight")
+    if any(key not in sd for key in required):
+        raise ValueError("Full inference requires a complete stage-2 checkpoint, such as stage2_best.pt")
+    d = sd[required[0]].shape[0]
+    sem_rank = sd[required[1]].shape[0]
+    gamma_hidden = sd[required[2]].shape[0]
+    model = FullRiskModel(d=d, sem_rank=sem_rank, gamma_hidden=gamma_hidden).to(device)
+    model.load_state_dict(sd, strict=True)
+    print(f"[Model] loaded complete checkpoint d={d} sem_rank={sem_rank} gamma_hidden={gamma_hidden}")
+    return model, d
+
+
+def resolve_inference_settings(args, ckpt):
+    saved = ckpt.get("args", {})
+    for key, fallback in (("K_iter", 2), ("max_length", 512), ("use_poison", False)):
+        if getattr(args, key) is None:
+            setattr(args, key, saved.get(key, fallback))
+    if not args.encoder:
+        args.encoder = saved.get("encoder")
+    if not args.encoder:
+        raise ValueError("Pass --encoder because this checkpoint does not record its encoder")
+    if args.K_iter < 0 or args.max_length <= 0:
+        raise ValueError("K_iter must be nonnegative and max_length must be positive")
+    print(f"[Settings] K_iter={args.K_iter} max_length={args.max_length} use_poison={args.use_poison}")
+
 
 def safe_auc(y_true: List[float], y_prob: List[float]) -> float:
     try:
@@ -86,6 +111,7 @@ class MeanPoolTextEncoder(nn.Module):
         from transformers import AutoTokenizer, AutoModel
         self.tokenizer = AutoTokenizer.from_pretrained(model_name, use_fast=True)
         self.model = AutoModel.from_pretrained(model_name)
+        self.model_name = model_name
         self.normalize = normalize
         self.device = device
         self.to(device)
@@ -296,41 +322,10 @@ def load_or_extend_cache(
     enc_batch_size: int,
     update_cache: bool = True,
 ):
-    role_texts_needed = list(dict.fromkeys(role_texts_needed))
-    q_texts_needed = list(dict.fromkeys(q_texts_needed))
-
-    if os.path.exists(cache_path):
-        role_texts, q_texts, role_emb, q_emb = load_any_embedding_cache(cache_path)
-        role2idx = {t: i for i, t in enumerate(role_texts)}
-        q2idx = {t: i for i, t in enumerate(q_texts)}
-
-        missing_roles = [t for t in role_texts_needed if t not in role2idx]
-        missing_qs = [t for t in q_texts_needed if t not in q2idx]
-
-        if missing_roles or missing_qs:
-            print(f"[Cache] extend: missing_roles={len(missing_roles)} missing_qs={len(missing_qs)}")
-            with torch.no_grad():
-                if missing_roles:
-                    new_r = encoder.encode_texts(missing_roles, max_length=max_length, batch_size=enc_batch_size).cpu()
-                    role_emb = torch.cat([role_emb, new_r], dim=0)
-                    role_texts.extend(missing_roles)
-                if missing_qs:
-                    new_q = encoder.encode_texts(missing_qs, max_length=max_length, batch_size=enc_batch_size).cpu()
-                    q_emb = torch.cat([q_emb, new_q], dim=0)
-                    q_texts.extend(missing_qs)
-
-            if update_cache:
-                save_embedding_cache(cache_path, role_texts, q_texts, role_emb, q_emb, as_training_format=True)
-                print(f"[Cache] updated -> {cache_path}")
-
-        return role_texts, q_texts, role_emb, q_emb
-    else:
-        print(f"[Cache] build new -> {cache_path}")
-        with torch.no_grad():
-            role_emb = encoder.encode_texts(role_texts_needed, max_length=max_length, batch_size=enc_batch_size).cpu()
-            q_emb = encoder.encode_texts(q_texts_needed, max_length=max_length, batch_size=enc_batch_size).cpu()
-        save_embedding_cache(cache_path, role_texts_needed, q_texts_needed, role_emb, q_emb, as_training_format=True)
-        return role_texts_needed, q_texts_needed, role_emb, q_emb
+    return load_or_compute_embeddings(
+        encoder, list(dict.fromkeys(role_texts_needed)), list(dict.fromkeys(q_texts_needed)),
+        cache_path, max_length, enc_batch_size, update_cache=update_cache,
+    )
 
 
 # -------------------------
@@ -349,13 +344,15 @@ def build_E_from_edges(n: int, edges: List[List[int]]) -> List[List[int]]:
     return E
 
 def get_y_graph_from_record(rec: Dict[str, Any], n: int) -> Optional[List[float]]:
-    if "y_graph" in rec and rec["y_graph"] is not None:
-        return [float(x) for x in rec["y_graph"]]
+    labels = rec.get("y_graph", rec.get("y"))
+    if labels is not None:
+        return validate_node_labels(labels, n, "y_graph")
     if "hallucinated_nodes" in rec and rec["hallucinated_nodes"] is not None:
         y = [0.0] * n
         for idx in rec["hallucinated_nodes"]:
-            if 0 <= int(idx) < n:
-                y[int(idx)] = 1.0
+            if isinstance(idx, bool) or not isinstance(idx, int) or not 0 <= idx < n:
+                raise ValueError("hallucinated_nodes must contain valid integer node indices")
+            y[idx] = 1.0
         return y
     return None
 
@@ -368,6 +365,7 @@ class GraphInferDataset(Dataset):
                  role_text_to_idx: Dict[str, int], q_text_to_idx: Dict[str, int],
                  group_key: str = "scenario_id"):
         self.rows = rows
+        self.graph_ids = assign_graph_ids(rows)
         self.roleid2text = roleid2text
         self.r2i = role_text_to_idx
         self.q2i = q_text_to_idx
@@ -386,30 +384,26 @@ class GraphInferDataset(Dataset):
         role_idx = [self.r2i[rt] for rt in role_texts]
 
         n = len(role_idx)
-        if "E" in r and r["E"] is not None:
-            E = r["E"]
-        elif "edges" in r and r["edges"] is not None:
-            E = build_E_from_edges(n, r["edges"])
-        else:
-            raise KeyError("Missing E or edges in record")
+        E = graph_adjacency(r)
 
         y_graph = r.get("y_graph", r.get("y", None))
         if y_graph is None:
             raise KeyError("Missing y_graph (or legacy y) in dataset mode")
 
+        y_graph = validate_node_labels(y_graph, n, "y_graph")
         y_solo = r.get("y_solo", None)
+        if y_solo is not None:
+            y_solo = validate_node_labels(y_solo, n, "y_solo")
 
         inj = r.get("injection_info", {}) or {}
         poison_target = int(inj.get("target", -1))
         poison_persist = 1 if bool(inj.get("persist", False)) else 0
 
-        gid = r.get(self.group_key, None)
-        if gid is None:
-            gid = r.get("question_id", "unknown")
-        gid = str(gid)
+        gid = record_group_id(r, self.group_key)
 
         return {
             "meta": {
+                "graph_id": self.graph_ids[i],
                 "group_id": gid,
                 "question_text": q_text,
                 "role_ids": role_ids,
@@ -467,6 +461,8 @@ def collate_graph_infer(batch: List[Dict[str, Any]]) -> Dict[str, Any]:
 # Localization metrics
 # -------------------------
 def topk_indices(x: torch.Tensor, k: int) -> torch.Tensor:
+    if int(k) <= 0 or x.numel() == 0:
+        raise ValueError("Top-k requires positive k and at least one node")
     k = min(int(k), x.numel())
     return torch.topk(x, k=k, largest=True).indices
 
@@ -600,6 +596,7 @@ def run_dataset_eval(
                 topk = min(export_topk, n)
                 top_idx = topk_indices(p, topk).tolist()
                 export_rows.append({
+                    "graph_id": meta["graph_id"],
                     "group_id": meta.get("group_id"),
                     "question_text": meta.get("question_text"),
                     "role_ids": meta.get("role_ids"),
@@ -699,12 +696,8 @@ def run_manual_sample(
     q_idx = q2i[q_text]
     n = len(role_idx)
 
-    if "E" in sample and sample["E"] is not None:
-        E_list = sample["E"]
-    elif "edges" in sample and sample["edges"] is not None:
-        E_list = build_E_from_edges(n, sample["edges"])
-    else:
-        raise KeyError("Manual sample must include E or edges")
+    graph_record = dict(sample, nodes=[{"role_id": rid} for rid in role_ids])
+    E_list = graph_adjacency(graph_record)
 
     # labels optional
     y_graph = get_y_graph_from_record(sample, n)
@@ -732,6 +725,7 @@ def run_manual_sample(
     h = out["h"][0, :n].detach().cpu()
 
     res = {
+        "graph_id": assign_graph_ids([graph_record])[0],
         "question_text": q_text,
         "role_ids": role_ids,
         "role_texts": role_texts_needed,
@@ -768,14 +762,14 @@ def main():
     ap.add_argument("--mode", type=str, choices=["dataset", "manual"], required=True)
 
     ap.add_argument("--roles_path", type=str, required=True)
-    ap.add_argument("--encoder", type=str, required=True)
+    ap.add_argument("--encoder", type=str, default="", help="defaults to the encoder recorded in the checkpoint")
     ap.add_argument("--ckpt", type=str, required=True)
 
-    ap.add_argument("--device", type=str, default="cuda")
-    ap.add_argument("--K_iter", type=int, default=2)
-    ap.add_argument("--use_poison", action="store_true")
+    ap.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
+    ap.add_argument("--K_iter", type=int, default=None, help="defaults to checkpoint K_iter, or 2 for legacy weights")
+    ap.add_argument("--use_poison", action=argparse.BooleanOptionalAction, default=None)
 
-    ap.add_argument("--max_length", type=int, default=512)
+    ap.add_argument("--max_length", type=int, default=None)
     ap.add_argument("--enc_batch_size", type=int, default=64)
 
     ap.add_argument("--cache_path", type=str, default="", help="embedding cache path (precomputed_emb.pt)")
@@ -800,38 +794,24 @@ def main():
     device = args.device
     roleid2text = load_roleid2text(args.roles_path)
 
-    # load ckpt to infer dim / hyperparams if possible
-    sd = load_state_dict_flexible(args.ckpt)
-    # infer dim from one param
-    # intrinsic.gate.weight is [d,d]
-    if "intrinsic.gate.weight" in sd:
-        d = sd["intrinsic.gate.weight"].shape[0]
-    elif "intrinsic.gate.weight" not in sd and "gate.weight" in sd:
-        d = sd["gate.weight"].shape[0]
-    else:
-        # fallback
-        d = 1024
-
-    # build model with defaults; sem_rank/gamma_hidden don't affect state shapes except these layers
-    # infer sem_rank from U.weight [r,d]
-    sem_rank = 64
-    if "trans.U.weight" in sd:
-        sem_rank = sd["trans.U.weight"].shape[0]
-    gamma_hidden = 32
-    # infer gamma_hidden from gamma_mlp.0.weight [gamma_hidden,2]
-    if "trans.gamma_mlp.0.weight" in sd:
-        gamma_hidden = sd["trans.gamma_mlp.0.weight"].shape[0]
-
-    model = FullRiskModel(d=d, sem_rank=sem_rank, gamma_hidden=gamma_hidden).to(device)
-    missing, unexpected = model.load_state_dict(sd, strict=False)
-    print(f"[Model] loaded. missing={len(missing)} unexpected={len(unexpected)} d={d} sem_rank={sem_rank} gamma_hidden={gamma_hidden}")
-    if missing:
-        print("  missing keys (first 10):", missing[:10])
-    if unexpected:
-        print("  unexpected keys (first 10):", unexpected[:10])
+    ckpt = load_ckpt(args.ckpt)
+    resolve_inference_settings(args, ckpt)
+    if not ks or min(ks) <= 0 or args.export_topk <= 0:
+        raise ValueError("ks and export_topk must be positive")
+    if args.batch_size <= 0 or args.enc_batch_size <= 0:
+        raise ValueError("Batch sizes must be positive")
+    model, d = model_from_checkpoint(ckpt, device)
 
     # encoder + cache
     encoder = MeanPoolTextEncoder(args.encoder, device=device, normalize=True, freeze=True)
+    if encoder.dim != d:
+        raise ValueError(f"Encoder dimension {encoder.dim} does not match checkpoint dimension {d}")
+    saved_metadata = ckpt.get("encoder_metadata")
+    if saved_metadata is not None:
+        if saved_metadata != encoder_metadata(encoder, args.max_length):
+            raise ValueError("Encoder or preprocessing differs from the training checkpoint")
+    else:
+        warnings.warn("Legacy checkpoint has no encoder fingerprint. Verify that --encoder matches training.")
     if args.cache_path:
         cache_path = args.cache_path
     else:
@@ -899,11 +879,8 @@ def main():
         else:
             sample = json.loads(args.manual_json)
 
-        # load cache if exists, else start empty and extend
-        if os.path.exists(cache_path):
-            role_texts, q_texts, role_emb, q_emb = load_any_embedding_cache(cache_path)
-        else:
-            role_texts, q_texts, role_emb, q_emb = [], [], torch.empty(0, encoder.dim), torch.empty(0, encoder.dim)
+        role_texts, q_texts = [], []
+        role_emb, q_emb = torch.empty(0, encoder.dim), torch.empty(0, encoder.dim)
 
         res = run_manual_sample(
             model=model,
