@@ -11,9 +11,6 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import eval_intervention as evaluation
-from workflow_utils import assign_graph_ids
-
-
 class EvaluationTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -124,16 +121,51 @@ class EvaluationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'unambiguously'):
             self.run_eval(answer)
 
-    def test_legacy_unique_result_can_resume(self):
+    def test_unversioned_legacy_result_cannot_reuse_old_parsed_answers(self):
         self.write(self.data, self.rows[:1])
         self.write(self.output, [{'scenario_id': 'same', 'gold': 'A',
                                  'majority_vote': 'A', 'is_correct': True}])
         self.args.resume = True
+        previous = self.output.read_bytes()
+        with patch.object(evaluation, 'make_client') as client:
+            with self.assertRaisesRegex(ValueError, 'older or unknown answer parser'):
+                asyncio.run(evaluation.run_evaluation(self.args))
+            client.assert_not_called()
+        self.assertEqual(self.output.read_bytes(), previous)
+
+    def test_resume_rejects_outdated_or_missing_parser_versions(self):
         async def answer(**kwargs): return ['A', 'A']
-        summary, count, created = self.run_eval(answer)
-        self.assertEqual((count, created), (0, 0))
-        self.assertEqual(summary['accuracy_all'], 1.0)
-        self.assertEqual(self.read_output()[0]['graph_id'], assign_graph_ids(self.rows[:1])[0])
+        self.run_eval(answer)
+        saved = self.read_output()
+        self.args.resume = True
+        for version in (None, evaluation.ANSWER_PARSER_VERSION - 1):
+            rows = copy.deepcopy(saved)
+            for row in rows:
+                if version is None:
+                    row['run_config'].pop('answer_parser_version')
+                else:
+                    row['run_config']['answer_parser_version'] = version
+            self.write(self.output, rows)
+            previous = self.output.read_bytes()
+            with patch.object(evaluation, 'make_client') as client:
+                with self.assertRaisesRegex(ValueError, 'older or unknown answer parser'):
+                    asyncio.run(evaluation.run_evaluation(self.args))
+                client.assert_not_called()
+            self.assertEqual(self.output.read_bytes(), previous)
+
+    def test_prose_is_not_scored_as_option_a_through_the_full_evaluation(self):
+        async def prose(*args, **kwargs):
+            return ['I cannot give a reliable answer.'] * 2
+        with patch.object(evaluation, 'make_client', return_value=AsyncMock()), \
+                patch.object(evaluation, 'run_round_async', side_effect=prose), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            summary = asyncio.run(evaluation.run_evaluation(self.args))
+        self.assertEqual((summary['n_completed'], summary['n_correct']), (2, 0))
+        for row in self.read_output():
+            self.assertEqual(row['final_answers'], ['Z', 'Z'])
+            self.assertEqual(row['majority_vote'], 'Z')
+            self.assertFalse(row['is_correct'])
+            self.assertEqual(row['run_config']['answer_parser_version'], evaluation.ANSWER_PARSER_VERSION)
 
     def test_resume_recovers_only_an_incomplete_final_line(self):
         async def answer(**kwargs): return ['A', 'A']

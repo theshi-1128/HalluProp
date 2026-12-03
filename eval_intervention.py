@@ -34,10 +34,73 @@ def load_jsonl(path: str) -> List[Dict[str, Any]]:
 def to_numpy(E) -> np.ndarray:
     return E if isinstance(E, np.ndarray) else np.array(E, dtype=np.int32)
 
+
+ANSWER_PARSER_VERSION = 2
+_CHOICE_TOKEN = r"(?:([A-D])|\(\s*([A-D])\s*\)|\[\s*([A-D])\s*\]|\\boxed\{\s*([A-D])\s*\})"
+_ANSWER_PREFIX = re.compile(
+    r"^(?:(?:the\s+)?(?:(?:final|correct)\s+)?answer(?:\s+is\s*|\s*[:：]\s*)"
+    r"|I\s+(?:choose|select)\s+(?:option\s+)?|(?:最终)?答案\s*(?:是|[:：])\s*)(.*)$",
+    re.IGNORECASE,
+)
+
+
+def _parse_choice_value(value: str, allow_explanation: bool = False) -> Optional[str]:
+    match = re.fullmatch(_CHOICE_TOKEN + r"(.*)", value.strip(), re.IGNORECASE)
+    if not match:
+        return None
+    suffix = match.group(5).strip()
+    if suffix and not re.fullmatch(r"[.!。]", suffix):
+        if not allow_explanation or not re.match(r"(?:[.!。:：]\s+|(?:because|since)\b)", suffix, re.IGNORECASE):
+            return None
+    return next(value.upper() for value in match.groups()[:4] if value is not None)
+
+
 def extract_choice(text: str) -> str:
-    t = (text or "").strip().upper()
-    m = re.findall(r"\b([ABCD])\b", t)
-    return m[-1] if m else "Z"
+    """Parse explicit answers; return Z for missing, ambiguous, or conflicting choices.
+
+    Accept a standalone final line or an answer declaration, optionally formatted
+    with parentheses, brackets, LaTeX boxing, Markdown bold, or inline code.
+    Letters occurring inside ordinary prose are never treated as answers.
+    """
+    value = (text or "").strip()
+    fenced = re.fullmatch(r"```(?:text)?\s*\n(.*?)\n```", value, re.DOTALL | re.IGNORECASE)
+    if fenced:
+        value = fenced.group(1).strip()
+    value = re.sub(r"(\*\*|__|`)(.+?)\1", lambda match: match.group(2), value)
+    lines = [line.strip() for line in value.splitlines() if line.strip()]
+    if not lines:
+        return "Z"
+
+    declared = []
+    for index, line in enumerate(lines):
+        # Sentence boundaries support an explanation after a declared answer,
+        # while still detecting a second, contradictory answer declaration.
+        for sentence in re.split(r"(?<=[.!?。])\s+", line):
+            match = _ANSWER_PREFIX.fullmatch(sentence)
+            if match:
+                answer = match.group(1).strip()
+                if not answer and index + 1 < len(lines):
+                    answer = lines[index + 1]
+                choice = _parse_choice_value(answer, allow_explanation=True)
+                if choice is None:
+                    return "Z"
+                declared.append(choice)
+
+    if declared:
+        # An independently presented option is also an explicit answer signal.
+        declared.extend(choice for line in lines if (choice := _parse_choice_value(line)))
+        last_sentence = re.split(r"(?<=[.!?。])\s+", lines[-1])[-1]
+        last_choice = _parse_choice_value(last_sentence)
+        if last_choice:
+            declared.append(last_choice)
+        return declared[0] if len(set(declared)) == 1 else "Z"
+
+    last_choice = _parse_choice_value(lines[-1])
+    if last_choice is None:
+        return "Z"
+    standalone = {_parse_choice_value(line) for line in lines}
+    standalone.discard(None)
+    return last_choice if len(standalone) == 1 else "Z"
 
 def truncate_text(text: str, max_chars: int) -> str:
     if not text: return ""
@@ -281,6 +344,12 @@ def load_resume_results(path, prepared, run_config):
         if graph_id not in by_id:
             raise ValueError(f"Saved graph {graph_id!r} is absent from the current input; use a new output file.")
         current = by_id[graph_id]
+        saved_config = saved.get("run_config")
+        if not isinstance(saved_config, dict) or saved_config.get("answer_parser_version") != run_config["answer_parser_version"]:
+            raise ValueError(
+                f"Saved graph {graph_id} uses an older or unknown answer parser. "
+                "Rerun evaluation with a new output file; saved choices cannot be reliably reparsed."
+            )
         if "run_config" in saved and saved["run_config"] != run_config:
             raise ValueError(f"Evaluation configuration changed for {graph_id}; use a new output file.")
         if "input_signature" in saved and saved["input_signature"] != current["input_signature"]:
@@ -328,6 +397,7 @@ async def run_evaluation(args):
     graph_ids = assign_graph_ids(dataset)
     run_config = {
         "version": 1,
+        "answer_parser_version": ANSWER_PARSER_VERSION,
         "model": args.model,
         "base_url": os.environ.get("OPENAI_BASE_URL") or "https://api.openai.com/v1",
         "R_rounds": args.R_rounds,

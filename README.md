@@ -143,12 +143,20 @@ are written.
 
 The MATH inputs used in this project are in multiple-choice `A/B/C/D` format.
 Intervention evaluation expects reference answers in `A/B/C/D` and verifies every
-role ID before calling the model. With `--resume`, completed graphs are reused and
+role ID before calling the model. Answer parsing accepts a standalone final option
+(for example, `C`, `(C)`, or `\boxed{C}`) or an explicit declaration such as
+`Final answer: C` or `The answer is C.`. Ordinary prose, refusal text without an
+answer, candidate lists, and conflicting explicit choices produce `Z` (invalid).
+Invalid answers remain incorrect in evaluation.
+
+With `--resume`, completed graphs are reused and
 failed graphs are retried. Summaries include all previously completed results and
 report both accuracy across all input graphs and accuracy across successfully
 executed graphs. Failed calls have an explicit `error` status. Changed model settings
-or role prompts require a separate results file. Legacy results can be resumed on
-unique matches, with a message that historical settings could not be verified.
+or role prompts require a separate results file. Results also record the answer
+parser version. Results from older or unversioned parsers require evaluation into
+a new output file: the old files do not retain the raw replies, and parsed choices
+also affect later interaction rounds, so their scores cannot be reliably migrated.
 Evaluation uses a file lock on Linux and macOS to prevent concurrent writers.
 
 Known-source risk propagation (`--use_poison`) is disabled by default in training
