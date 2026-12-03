@@ -13,9 +13,9 @@ This repository contains official implementation of our paper.
 
 To summarize, the key contributions of this work are:  
 
-- We investigate a new hallucination diagnosis paradigm in MAS by shifting the focus from post-hoc detection to pre-hoc inference, revealing the impact of agent roles and communication topology on hallucination diffusion.
-- We present HalluProp, a propagation-aware hallucination inference framework that collectively models intra- and inter-agent risks, enabling end-to-end differentiable graph-based inference via a Noisy-OR formulation.
-- Extensive experiments show that HalluProp detects potential hallucinations without multi-round execution, achieving state-of-the-art performance.
+- We investigate a new hallucination diagnosis strategy in MAS by shifting the focus from post-hoc detection to pre-hoc risk inference, enabling early localization and intervention of agent failure risks before MAS execution.
+- We propose HalluProp, a propagation-aware hallucination diagnosis framework that aggregates intra- and inter-agent risks, enabling end-to-end systemic hallucination inference before response generation using a differentiable Noisy-OR inference over the communication graph.
+- Extensive experiments show that HalluProp achieves an average AUROC of 84.6% with sub-second latency, highlighting its practicality as an upstream risk-screening mechanism complementary to post-hoc methods.
 
 
 ## Code Specification
