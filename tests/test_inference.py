@@ -33,11 +33,34 @@ class InferenceTests(unittest.TestCase):
     def test_training_settings_restored_and_explicit_overrides_preserved(self):
         ckpt = {'args': {'K_iter': 4, 'max_length': 128, 'encoder': 'saved', 'use_poison': True}}
         args = argparse.Namespace(K_iter=None, max_length=None, encoder='', use_poison=None)
-        infer.resolve_inference_settings(args, ckpt)
-        self.assertEqual((args.K_iter, args.max_length, args.encoder, args.use_poison), (4, 128, 'saved', True))
+        with self.assertWarnsRegex(UserWarning, 'disabled by default'):
+            infer.resolve_inference_settings(args, ckpt)
+        self.assertEqual((args.K_iter, args.max_length, args.encoder, args.use_poison), (4, 128, 'saved', False))
         args = argparse.Namespace(K_iter=0, max_length=256, encoder='selected', use_poison=False)
         infer.resolve_inference_settings(args, ckpt)
         self.assertEqual((args.K_iter, args.max_length, args.encoder, args.use_poison), (0, 256, 'selected', False))
+
+    def test_known_source_propagation_requires_explicit_opt_in(self):
+        ckpt = {'args': {'K_iter': 0, 'max_length': 128, 'encoder': 'saved', 'use_poison': True}}
+        model = infer.FullRiskModel(8)
+        inputs = dict(eR=torch.randn(1, 2, 8), eQ=torch.randn(1, 8),
+                      E=torch.zeros(1, 2, 2), node_mask=torch.ones(1, 2))
+        target = torch.tensor([1])
+        for requested, expected in ((None, False), (False, False), (True, True)):
+            with self.subTest(requested=requested):
+                args = argparse.Namespace(K_iter=None, max_length=None, encoder='', use_poison=requested)
+                if requested is None:
+                    with self.assertWarns(UserWarning):
+                        infer.resolve_inference_settings(args, ckpt)
+                else:
+                    infer.resolve_inference_settings(args, ckpt)
+                self.assertEqual(args.use_poison, expected)
+                out = model(**inputs, K_iter=args.K_iter,
+                            poison_target=target if args.use_poison else None)
+                if expected:
+                    self.assertGreater(out['h'][0, 1].item(), .999)
+                else:
+                    torch.testing.assert_close(out['h'], out['pi'])
 
     def test_train_infer_forward_and_gradient_parity(self):
         torch.manual_seed(6)

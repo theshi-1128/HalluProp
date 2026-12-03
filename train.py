@@ -647,7 +647,7 @@ def evaluate_stage2(
     lambda_orth: float,
     pos_weight_graph: float = 0.0,
     pos_weight_anchor: float = 0.0,
-    use_poison: bool = True,
+    use_poison: bool = False,
 ) -> Dict[str, float]:
     model.eval()
 
@@ -735,7 +735,7 @@ def main():
     ap.add_argument("--init_intrinsic_ckpt", type=str, default="")
 
     # encoder
-    ap.add_argument("--encoder", type=str, default="./models/bge-large-en-v1.5")
+    ap.add_argument("--encoder", type=str, default="bert-base-uncased")
     ap.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     ap.add_argument("--max_length", type=int, default=512)
     ap.add_argument("--enc_batch_size", type=int, default=64)
@@ -772,7 +772,8 @@ def main():
     ap.add_argument("--pos_weight_anchor", type=float, default=0.0)
 
     # poison handling
-    ap.add_argument("--use_poison", action="store_true")
+    ap.add_argument("--use_poison", "--use-poison", action="store_true", default=False,
+                    help="opt in to using known injection targets as fixed high-risk sources")
 
     # logging / saving
     ap.add_argument("--log_every", type=int, default=50)

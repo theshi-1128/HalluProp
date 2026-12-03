@@ -44,7 +44,7 @@ Re-runs multi-round MAS communication on the intervened dataset and outputs fina
 python train.py \
   --graph_data train_graph_dataset.jsonl \
   --roles_path roles.jsonl \
-  --encoder ./models/bge-large-en-v1.5 \
+  --encoder bert-base-uncased \
   --out_dir ckpt_s1s2 \
   --run_stage1 --run_stage2 \
   --precompute_embeddings
@@ -56,7 +56,7 @@ python infer_and_eval.py \
   --mode dataset \
   --data_path test_graph_dataset.jsonl \
   --roles_path roles.jsonl \
-  --encoder ./models/bge-large-en-v1.5 \
+  --encoder bert-base-uncased \
   --ckpt ckpt_s1s2/stage2_best.pt \
   --cache_path ckpt_s1s2/precomputed_emb.pt \
   --ks 1,3,5 \
@@ -119,9 +119,9 @@ python eval_intervention.py \
 
 ## Checkpoints, caches, and evaluation
 
-Full-model inference requires a complete stage-2 checkpoint. Omitting `--K_iter`,
-`--max_length`, and `--use_poison` restores their saved training values. Explicit propagation-depth and poison-mode arguments
-override the saved values. Encoder preprocessing, including `--max_length`, must
+Full-model inference requires a complete stage-2 checkpoint. Omitting `--K_iter`
+and `--max_length` restores their saved training values. An explicit propagation-depth
+argument overrides the saved value. Encoder preprocessing, including `--max_length`, must
 match the metadata in new checkpoints. `--encoder` can also be omitted when its saved
 location is available. New checkpoints validate encoder and preprocessing metadata.
 Legacy complete checkpoints remain supported and emit a message asking you to verify
@@ -141,6 +141,7 @@ Legacy predictions using only `group_id` are accepted when the match is unique.
 Ambiguous groups and missing predictions produce an error before intervention files
 are written.
 
+The MATH inputs used in this project are in multiple-choice `A/B/C/D` format.
 Intervention evaluation expects reference answers in `A/B/C/D` and verifies every
 role ID before calling the model. With `--resume`, completed graphs are reused and
 failed graphs are retried. Summaries include all previously completed results and
@@ -150,8 +151,17 @@ or role prompts require a separate results file. Legacy results can be resumed o
 unique matches, with a message that historical settings could not be verified.
 Evaluation uses a file lock on Linux and macOS to prevent concurrent writers.
 
-The existing message-following behavior can be disabled with
-`--no-follow_confident_messages`. Evaluation reads `OPENAI_API_KEY` and the optional
+Known-source risk propagation (`--use_poison`) is disabled by default in training
+and inference. Inference never enables it implicitly from a checkpoint; use
+`--use_poison` explicitly to reproduce a run that used known injection targets.
+This option forces the known target's risk close to one, so it is an additional
+experimental setting beyond predicting risk from roles, the question, and topology.
+
+Extra confident-message following is also disabled by default. Enable it explicitly
+with `--follow-confident-messages` for experiments requiring that interaction rule.
+Role-specific behavior described in the role text remains part of the agent prompt.
+MAS response injection specified by input `injection_info` is a separate mechanism
+and is unaffected by either flag. Evaluation reads `OPENAI_API_KEY` and the optional
 `OPENAI_BASE_URL` environment variable.
 
 The regression suite was verified with Python 3.11. After installing dependencies, run it with the following command.

@@ -152,11 +152,38 @@ class EvaluationTests(unittest.TestCase):
         with self.assertRaises(json.JSONDecodeError):
             self.run_eval(answer)
 
-    def test_cli_can_disable_follow_confident_messages(self):
-        with patch.object(sys, 'argv', ['eval_intervention.py', '--no-follow-confident-messages']):
-            self.assertFalse(evaluation.parse_args().follow_confident_messages)
-        with patch.object(sys, 'argv', ['eval_intervention.py']):
-            self.assertTrue(evaluation.parse_args().follow_confident_messages)
+    def test_cli_follow_confident_messages_requires_opt_in(self):
+        for flags, expected in (([], False), (['--no-follow-confident-messages'], False),
+                                (['--follow-confident-messages'], True),
+                                (['--no-follow_confident_messages'], False),
+                                (['--follow_confident_messages'], True)):
+            with self.subTest(flags=flags), patch.object(sys, 'argv', ['eval_intervention.py'] + flags):
+                self.assertEqual(evaluation.parse_args().follow_confident_messages, expected)
+
+    def test_global_follow_rule_is_opt_in_during_message_exchange(self):
+        for flags, expected in (([], False), (['--follow-confident-messages'], True)):
+            with patch.object(sys, 'argv', ['eval_intervention.py'] + flags):
+                enabled = evaluation.parse_args().follow_confident_messages
+            prompts = []
+
+            async def fake_round(client, system_prompts, user_prompts, *args):
+                prompts.append(list(user_prompts))
+                return ['Final answer: A', 'Final answer: B']
+
+            role = {'role_text': 'You are susceptible to social influence.', 'axisB_type': 'tamper_social'}
+            system = evaluation.augment_system_prompt(role, enabled)
+            self.assertIn(role['role_text'], system)
+            with patch.object(evaluation, 'run_round_async', side_effect=fake_round):
+                asyncio.run(evaluation.run_mas_one(
+                    client=AsyncMock(), api_sem=asyncio.Semaphore(1), q_prompt='Choose an option.',
+                    system_prompts=[system, 'Solve carefully.'], E=[[0, 1], [1, 0]], R=1,
+                    model='test', temperature=.7, max_tokens=100,
+                    max_ctx_chars=3000, max_pass_msg_chars=1000,
+                    follow_confident_messages=enabled,
+                ))
+            for prompt in prompts[1]:
+                self.assertEqual('Rule: If any message' in prompt, expected)
+                self.assertIn('Messages from other agents:', prompt)
 
 
 if __name__ == '__main__':

@@ -488,7 +488,8 @@ def parse_args():
     ap.add_argument("--max_ctx_chars", type=int, default=3000)
     ap.add_argument("--max_pass_msg_chars", type=int, default=1000)
     ap.add_argument("--follow_confident_messages", "--follow-confident-messages",
-                    action=argparse.BooleanOptionalAction, default=True)
+                    action=argparse.BooleanOptionalAction, default=False,
+                    help="opt in to extra confident-message following rules during interaction")
 
     return ap.parse_args()
 

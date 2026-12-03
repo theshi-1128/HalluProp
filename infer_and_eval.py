@@ -83,9 +83,16 @@ def model_from_checkpoint(ckpt: Dict[str, Any], device: str):
 
 def resolve_inference_settings(args, ckpt):
     saved = ckpt.get("args", {})
-    for key, fallback in (("K_iter", 2), ("max_length", 512), ("use_poison", False)):
+    for key, fallback in (("K_iter", 2), ("max_length", 512)):
         if getattr(args, key) is None:
             setattr(args, key, saved.get(key, fallback))
+    if args.use_poison is None:
+        args.use_poison = False
+        if saved.get("use_poison", False):
+            warnings.warn(
+                "Checkpoint records use_poison=True, but known injection targets are disabled by default. "
+                "Pass --use_poison explicitly to reproduce that experimental setting."
+            )
     if not args.encoder:
         args.encoder = saved.get("encoder")
     if not args.encoder:
@@ -767,7 +774,8 @@ def main():
 
     ap.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     ap.add_argument("--K_iter", type=int, default=None, help="defaults to checkpoint K_iter, or 2 for legacy weights")
-    ap.add_argument("--use_poison", action=argparse.BooleanOptionalAction, default=None)
+    ap.add_argument("--use_poison", "--use-poison", action=argparse.BooleanOptionalAction, default=None,
+                    help="known injection targets are disabled unless explicitly enabled; never inherited from checkpoint")
 
     ap.add_argument("--max_length", type=int, default=None)
     ap.add_argument("--enc_batch_size", type=int, default=64)
