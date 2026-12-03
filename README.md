@@ -20,7 +20,7 @@ To summarize, the key contributions of this work are:
 
 ## Code Specification
 
-### 1) `train_HalluProp.py`）
+### 1) `train.py`）
 Used to train the HalluProp method in the paper: it first learns intra-agent intrinsic risk, then incorporates graph structure to learn inter-agent propagation risk, and finally infers the final hallucination risk via a differentiable Noisy-OR mechanism.
 ### 2) `infer_and_eval.py`
 Loads the trained model, outputs a risk score for each node (agent) in the MAS for every sample in the dataset, and computes evaluation metrics.
@@ -41,7 +41,7 @@ Re-runs multi-round MAS communication on the intervened dataset and outputs fina
 
 1. Train HalluProp
 ```bash
-python train_mas_risk_final.py \
+python train.py \
   --graph_data train_graph_dataset.jsonl \
   --roles_path roles.jsonl \
   --encoder ./models/bge-large-en-v1.5 \
@@ -109,7 +109,7 @@ python eval_intervention.py \
 **B) Refinement**：
 ```bash  
   python eval_intervention.py \
-  --data_path outputs/test_graph_pruned.jsonl \
+  --data_path outputs/test_graph_refined.jsonl \
   --roles_path outputs/roles_refined.jsonl \
   --out_path outputs/refine_results.jsonl \
   --strategy_tag refine \
