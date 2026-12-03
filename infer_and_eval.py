@@ -2,6 +2,11 @@ import os
 import json
 import argparse
 import warnings
+import hashlib
+import math
+import tempfile
+from pathlib import Path
+from collections import Counter
 from typing import List, Dict, Any, Tuple, Optional
 
 import torch
@@ -12,8 +17,201 @@ from tqdm import tqdm
 
 from sklearn.metrics import roc_auc_score
 
-from embedding_cache import encoder_metadata, load_or_compute_embeddings
-from workflow_utils import assign_graph_ids, graph_adjacency, record_group_id, validate_node_labels
+
+
+def encoder_metadata(encoder, max_length):
+    identity = getattr(encoder, "_cache_identity", None)
+    if identity is None:
+        model_name = str(encoder.model_name)
+        local_path = Path(model_name).expanduser()
+        config = getattr(getattr(encoder, "model", None), "config", None)
+        revision = getattr(config, "_commit_hash", None)
+        if local_path.is_dir():
+            digest = hashlib.sha256()
+            for path in sorted(local_path.iterdir()):
+                if path.is_file() and path.suffix in {".json", ".txt", ".bin", ".safetensors", ".model"}:
+                    digest.update(path.name.encode("utf-8") + b"\0")
+                    with path.open("rb") as stream:
+                        for chunk in iter(lambda: stream.read(8 * 1024 * 1024), b""):
+                            digest.update(chunk)
+            model_name = "local:" + digest.hexdigest()
+            revision = None
+        identity = {"model_name": model_name, "revision": revision}
+        encoder._cache_identity = identity
+    return {
+        "version": 1,
+        **identity,
+        "dimension": int(encoder.dim),
+        "pooling": "attention_masked_mean",
+        "normalize": bool(encoder.normalize),
+        "max_length": int(max_length),
+    }
+
+def atomic_torch_save(payload, path):
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    handle, temporary = tempfile.mkstemp(prefix=target.name + ".", suffix=".tmp", dir=target.parent)
+    os.close(handle)
+    try:
+        torch.save(payload, temporary)
+        os.replace(temporary, target)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+def _text_bank(texts, embeddings, dimension):
+    if not isinstance(texts, list) or not all(isinstance(text, str) for text in texts):
+        raise ValueError("Embedding cache has invalid text keys")
+    if not isinstance(embeddings, torch.Tensor) or embeddings.shape != (len(texts), dimension):
+        raise ValueError("Embedding cache shape does not match its text keys or encoder")
+    if not torch.isfinite(embeddings).all():
+        raise ValueError("Embedding cache contains non-finite values")
+    bank = {}
+    for text, vector in zip(texts, embeddings.float()):
+        if text in bank and not torch.equal(bank[text], vector):
+            raise ValueError("Embedding cache has conflicting vectors for the same text")
+        bank[text] = vector
+    return bank
+
+def _encode_missing(encoder, texts, bank, max_length, batch_size):
+    missing = list(dict.fromkeys(text for text in texts if text not in bank))
+    if missing:
+        vectors = encoder.encode_texts(missing, max_length=max_length, batch_size=batch_size)
+        bank.update(_text_bank(missing, vectors.detach().cpu(), int(encoder.dim)))
+    if not texts:
+        return torch.empty((0, int(encoder.dim)), dtype=torch.float32)
+    return torch.stack([bank[text] for text in texts])
+
+@torch.no_grad()
+def load_or_compute_embeddings(
+    encoder, role_texts, question_texts, cache_path, max_length, batch_size, update_cache=True
+):
+    role_texts = list(role_texts)
+    question_texts = list(question_texts)
+    metadata = encoder_metadata(encoder, max_length)
+    role_bank, question_bank = {}, {}
+    cache_exists = bool(cache_path) and os.path.exists(cache_path)
+    if cache_exists:
+        cached = torch.load(cache_path, map_location="cpu", weights_only=True)
+        if not isinstance(cached, dict):
+            raise ValueError("Embedding cache must contain a dictionary")
+        if cached.get("encoder_metadata") == metadata:
+            role_bank = _text_bank(
+                cached.get("roles", cached.get("role_texts")), cached.get("role_emb"), encoder.dim
+            )
+            question_bank = _text_bank(
+                cached.get("questions", cached.get("q_texts")), cached.get("q_emb"), encoder.dim
+            )
+        else:
+            print(f"[Cache] rebuilding {cache_path}: encoder metadata differs or is absent")
+
+    role_emb = _encode_missing(encoder, role_texts, role_bank, max_length, batch_size)
+    q_emb = _encode_missing(encoder, question_texts, question_bank, max_length, batch_size)
+    if cache_path and (update_cache or not cache_exists):
+        stored_roles = list(role_bank)
+        stored_questions = list(question_bank)
+        atomic_torch_save({
+            "roles": stored_roles,
+            "questions": stored_questions,
+            "role_emb": _encode_missing(encoder, stored_roles, role_bank, max_length, batch_size),
+            "q_emb": _encode_missing(encoder, stored_questions, question_bank, max_length, batch_size),
+            "encoder_metadata": metadata,
+        }, cache_path)
+    return role_texts, question_texts, role_emb, q_emb
+
+def validate_node_labels(labels, n, name):
+    if not isinstance(labels, list) or len(labels) != n:
+        raise ValueError(f"{name} must be a list of exactly {n} node labels")
+    if any(not isinstance(value, (int, float)) or not math.isfinite(value) or value not in (0, 1)
+           for value in labels):
+        raise ValueError(f"{name} must contain only finite binary labels (0 or 1)")
+    return [float(value) for value in labels]
+
+def record_group_id(record, group_key="scenario_id"):
+    value = record.get(group_key)
+    if value is None:
+        value = record.get("question_id")
+    return str(value) if value is not None else "unknown"
+
+def graph_adjacency(record):
+    nodes = record.get("nodes", record.get("role_ids"))
+    if not isinstance(nodes, list) or not nodes:
+        raise ValueError("A graph needs a nonempty nodes or role_ids list")
+    n = len(nodes)
+    matrix = record.get("E")
+    if matrix is not None:
+        if (not isinstance(matrix, list) or len(matrix) != n
+                or any(not isinstance(row, list) or len(row) != n for row in matrix)):
+            raise ValueError(f"E must be a {n} by {n} matrix")
+        if any(value not in (0, 1) for row in matrix for value in row):
+            raise ValueError("E must contain only binary values")
+        matrix = [[int(value) for value in row] for row in matrix]
+
+    edges = record.get("edges")
+    if edges is not None:
+        if not isinstance(edges, list):
+            raise ValueError("edges must be a list of [sender, receiver] pairs")
+        from_edges = [[0] * n for _ in range(n)]
+        for edge in edges:
+            if not isinstance(edge, (list, tuple)) or len(edge) != 2:
+                raise ValueError("Each edge must be a [sender, receiver] pair")
+            try:
+                sender, receiver = map(int, edge)
+            except (TypeError, ValueError, OverflowError) as error:
+                raise ValueError("Edge indices must be integers") from error
+            if any(isinstance(value, bool) or str(value) != str(index)
+                   for value, index in zip(edge, (sender, receiver))):
+                raise ValueError("Edge indices must be integers")
+            if not (0 <= sender < n and 0 <= receiver < n):
+                raise ValueError(f"Edge {edge} is outside the {n}-node graph")
+            from_edges[receiver][sender] = 1
+        if matrix is not None and matrix != from_edges:
+            raise ValueError("E and edges describe different communication graphs")
+        matrix = from_edges
+
+    if matrix is None:
+        raise ValueError("A graph needs E or edges")
+    return matrix
+
+def assign_graph_ids(rows):
+    ids = []
+    seen = set()
+    occurrences = Counter()
+    for record in rows:
+        matrix = graph_adjacency(record)
+        explicit = record.get("graph_id")
+        if explicit is not None:
+            if isinstance(explicit, bool) or not isinstance(explicit, (str, int)) or not str(explicit).strip():
+                raise ValueError("graph_id must be a nonempty string or integer")
+            graph_id = str(explicit)
+        else:
+            if "nodes" in record:
+                try:
+                    role_ids = [str(node["role_id"]) for node in record["nodes"]]
+                except (KeyError, TypeError) as error:
+                    raise ValueError("Every node must include role_id") from error
+            else:
+                role_ids = [str(role_id) for role_id in record["role_ids"]]
+            identity = {
+                "scenario_id": record_group_id(record),
+                "question_id": record.get("question_id"),
+                "question_text": record.get("question_text") or (record.get("meta") or {}).get("question_text", ""),
+                "role_ids": role_ids,
+                "E": matrix,
+                "variants": {key: record.get(key) for key in (
+                    "variant_mode", "variant_id", "E_variant_id", "topology_id",
+                    "graph_variant_id", "injection_info",
+                )},
+            }
+            encoded = json.dumps(identity, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+            digest = hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+            graph_id = f"graph-{digest}-{occurrences[digest]}"
+            occurrences[digest] += 1
+        if graph_id in seen:
+            raise ValueError(f"Duplicate graph_id {graph_id!r}")
+        seen.add(graph_id)
+        ids.append(graph_id)
+    return ids
 
 
 def read_jsonl(path: str, max_rows: int = 0) -> List[Dict[str, Any]]:
